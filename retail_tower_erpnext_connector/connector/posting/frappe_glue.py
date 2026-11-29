@@ -74,6 +74,7 @@ from .return_builder import (
 )
 from .reversal_builder import build_reversing_invoice, reversal_stamp_source
 from .reversal_policy import UnsupportedReversal, assert_reversal_supported
+from .stock_ledger_policy import StockLedgerMismatch, verify_stock_ledger
 from .stock_policy import (
 	ReturnLineMismatch,
 	UnsupportedTrackedItem,
@@ -230,6 +231,8 @@ def _invoice_snapshot(document_ref: ErpnextDocumentRef) -> InvoiceSnapshot:
 			for r in doc.get("items") or ()
 		),
 		representation=persisted_from_doc(doc),
+		update_stock=bool(doc.get("update_stock")),
+		is_return=bool(doc.get("is_return")),
 	)
 
 
@@ -310,16 +313,33 @@ class _CannotVerify(Exception):
 
 
 def _existing_mismatch(work_item: PostingWorkItem, document_ref: ErpnextDocumentRef) -> str | None:
-	"""RT-331 identity first (versioned work items only), then the RT-378 representation.
+	"""The existing invoice's identity and representation (RT-331, RT-378), then its Stock Ledger (RT-1285).
 
-	Returns the mismatch reason, or ``None`` when the document matches. Raises :class:`_CannotVerify`
-	when the invoice cannot be read or the expected representation cannot be rebuilt.
+	The invoice is read ONCE. Returns the first mismatch reason, or ``None`` when the document matches. Raises
+	:class:`_CannotVerify` when any of it cannot be read now (retried, never assumed to match).
 	"""
 	try:
 		snapshot = _invoice_snapshot(document_ref)
 		company = _replay_company(work_item)
 	except Exception as exc:
 		raise _CannotVerify(str(exc)) from exc
+	mismatch = _existing_representation_mismatch(work_item, snapshot, company)
+	if mismatch is not None:
+		return mismatch
+	try:
+		return _existing_stock_mismatch(work_item, document_ref, snapshot)
+	except Exception as exc:
+		raise _CannotVerify(f"the Stock Ledger cannot be read: {exc}") from exc
+
+
+def _existing_representation_mismatch(
+	work_item: PostingWorkItem, snapshot: InvoiceSnapshot, company: str | None
+) -> str | None:
+	"""RT-331 identity first (versioned work items only), then the RT-378 representation.
+
+	Returns the mismatch reason, or ``None`` when the document matches. Raises :class:`_CannotVerify`
+	when the expected representation cannot be rebuilt.
+	"""
 	if work_item.resolution_version is not None:
 		identity = check_existing(work_item, snapshot)
 		if identity is not None:
@@ -329,6 +349,42 @@ def _existing_mismatch(work_item: PostingWorkItem, document_ref: ErpnextDocument
 	except Exception as exc:  # incl. RepresentationMismatch for an unknown company
 		raise _CannotVerify(f"expected representation cannot be rebuilt: {exc}") from exc
 	return check_replayed_representation(snapshot, expected)
+
+
+def _existing_stock_mismatch(
+	work_item: PostingWorkItem, document_ref: ErpnextDocumentRef, snapshot: InvoiceSnapshot
+) -> str | None:
+	"""⏳ BENCH-VALIDATION. RT-1285 (G8-4): a persisted invoice is held to the same Stock Ledger check as a new one.
+
+	Replay, lost-ack recovery and duplicate-provenance recovery all come through here. A mismatch is reported as
+	``stock_ledger: ...`` and acked ``reconciliation_required``: the document stays, never cancelled or amended
+	(893). A document that is not submitted or moves no stock has nothing to check here (the identity and
+	representation checks own the docstatus).
+	"""
+	if snapshot.docstatus != 1 or not snapshot.update_stock:
+		return None
+	try:
+		_verify_stock_ledger(
+			document_ref.name,
+			inward=snapshot.is_return,
+			frozen_warehouse=_frozen_warehouse(work_item),
+			persisted=True,
+		)
+	except StockLedgerMismatch as exc:
+		return f"stock_ledger: {exc}"
+	return None
+
+
+def _frozen_warehouse(work_item: PostingWorkItem) -> str | None:
+	"""RT-1285: the Warehouse a SALE's stock rows must post on, when the feed froze one (RT-331).
+
+	A credit note restores each row to its ORIGINAL row's Warehouse (the reversal builder copies it), so its rows
+	are checked against their own Warehouse, as is a sale without a frozen ref (the local store map).
+	"""
+	frozen = work_item.sale.warehouse_ref
+	if work_item.kind != "sale_post" or frozen is None:
+		return None
+	return frozen["name"]
 
 
 def _ack_existing(
@@ -886,7 +942,11 @@ def _submit_or_reject(
 		# RT-378: what ERPNext must persist (a reversal: company = the original's, linked).
 		expected = expected_from_payload(doc_payload)
 		sinv = _submit_atomically(
-			doc_payload, expected, batch_intents, expected_outstanding=_expected_outstanding(work_item)
+			doc_payload,
+			expected,
+			batch_intents,
+			expected_outstanding=_expected_outstanding(work_item),
+			frozen_warehouse=_frozen_warehouse(work_item),
 		)
 		document_ref = ErpnextDocumentRef(doctype=_SALES_INVOICE, name=sinv.name)
 	except _transient_exceptions() as exc:
@@ -901,10 +961,17 @@ def _submit_or_reject(
 		return _recover_or_reject_unsupported(
 			work_item, key, exc, client=client, store=store, correlation_id=correlation_id
 		)
-	except (SettlementDrift, RepresentationMismatch, BatchPostingMismatch, SiteCompanyNotConfigured) as exc:
+	except (
+		SettlementDrift,
+		RepresentationMismatch,
+		BatchPostingMismatch,
+		StockLedgerMismatch,
+		SiteCompanyNotConfigured,
+	) as exc:
 		# RT-78 — ERPNext's computed totals left change/outstanding/write-off on a settled invoice.
 		# RT-378 / D1 — ERPNext holds a value Retail Tower did not send ("representation: ...");
 		# RT-452 — ERPNext posted another Batch or quantity than the intent (never a success);
+		# RT-1285 — a stock row's Stock Ledger Entry is missing, extra, on another Warehouse or moved another qty;
 		# SiteCompanyNotConfigured is a plain config rejection (no default company), before insert.
 		# _submit_atomically already rolled the insert back; nothing was submitted. Caught BEFORE the
 		# dup-provenance clause, whose fallback catches Exception on a frappe missing those names.
@@ -1291,6 +1358,7 @@ def _submit_atomically(
 	batch_intents: dict[int, str] | None = None,
 	*,
 	expected_outstanding: str | None = None,
+	frozen_warehouse: str | None = None,
 ):
 	"""Insert + submit one Sales Invoice as a unit: on ANY failure, undo it before re-raising (RT-48).
 
@@ -1307,6 +1375,11 @@ def _submit_atomically(
 	RT-452 (891/892): after ``submit()`` each batch row in ``batch_intents`` (``{row position: Batch}``)
 	must have posted exactly that Batch and quantity; otherwise :class:`BatchPostingMismatch` rolls the
 	submitted invoice, its Stock Ledger Entries and bundles back. The ledger exists only after submit.
+
+	RT-1285 (G8-3): then EVERY stock row of a stock-moving invoice must have exactly one live Stock Ledger Entry on
+	its Warehouse (the feed's frozen one for a sale) for exactly its signed stock quantity, and no other entry may
+	exist; otherwise :class:`StockLedgerMismatch` rolls it back the same way. The batch check runs first, so a
+	batch row keeps its RT-452 reason.
 	"""
 	frappe.db.savepoint(_SUBMIT_SAVEPOINT)
 	try:
@@ -1322,6 +1395,10 @@ def _submit_atomically(
 		sinv.submit()
 		if batch_intents:
 			_verify_batch_postings(sinv.name, batch_intents, inward=bool(doc_payload.get("is_return")))
+		if doc_payload.get("update_stock"):
+			_verify_stock_ledger(
+				sinv.name, inward=bool(doc_payload.get("is_return")), frozen_warehouse=frozen_warehouse
+			)
 	except BaseException:
 		try:
 			frappe.db.rollback(save_point=_SUBMIT_SAVEPOINT)
@@ -1446,6 +1523,52 @@ def _verify_batch_postings(invoice: str, batch_intents: dict[int, str], *, inwar
 	bundles = sorted({row["serial_and_batch_bundle"] for row in rows if row.get("serial_and_batch_bundle")})
 	entries = _read_bundle_entries(bundles, ["parent", "batch_no", "qty"])
 	verify_batch_postings(batch_intents, inward=inward, rows=rows, ledger=ledger, entries=entries)
+
+
+def _verify_stock_ledger(
+	invoice: str, *, inward: bool, frozen_warehouse: str | None, persisted: bool = False
+) -> None:
+	"""Read the invoice's rows, its live Stock Ledger Entries and its Items' stock flag; verify them (RT-1285).
+
+	⏳ BENCH-VALIDATION. Called inside ``_submit_atomically``'s savepoint (a mismatch rolls back) and on a
+	persisted invoice by :func:`_existing_stock_mismatch` (``persisted``: a mismatch acks
+	``reconciliation_required``; a stock row with no entry is tolerated, see :func:`verify_stock_ledger`).
+
+	KNOWN LIMIT (review): an invoice with Packed Item rows (a Product Bundle) is NOT checked. ERPNext writes a
+	bundle's Stock Ledger Entries for its packed items, not the invoice row, and which row their
+	``voucher_detail_no`` names is not proven on the bench yet. Such an invoice posts exactly as before RT-1285
+	rather than being rejected on a guess.
+	"""
+	packed = frappe.get_all(
+		"Packed Item", filters={"parent": invoice, "parenttype": _SALES_INVOICE}, fields=["name"]
+	)
+	if packed:
+		return
+	rows = frappe.get_all(
+		"Sales Invoice Item",
+		filters={"parent": invoice, "parenttype": _SALES_INVOICE},
+		fields=["name", "idx", "item_code", "stock_qty", "warehouse"],
+	)
+	ledger = frappe.get_all(
+		"Stock Ledger Entry",
+		filters={"voucher_type": _SALES_INVOICE, "voucher_no": invoice, "is_cancelled": 0},
+		fields=["voucher_detail_no", "actual_qty", "warehouse"],
+	)
+	codes = sorted({row["item_code"] for row in rows if row.get("item_code")})
+	items = (
+		frappe.get_all("Item", filters={"name": ["in", codes]}, fields=["name", "is_stock_item"])
+		if codes
+		else []
+	)
+	stock_items = {item["name"] for item in items if item.get("is_stock_item")}
+	verify_stock_ledger(
+		rows,
+		ledger,
+		stock_items=stock_items,
+		inward=inward,
+		frozen_warehouse=frozen_warehouse,
+		persisted=persisted,
+	)
 
 
 def _posting_clock() -> PostingClock:

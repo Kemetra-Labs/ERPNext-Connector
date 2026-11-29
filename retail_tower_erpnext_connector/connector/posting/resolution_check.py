@@ -55,6 +55,9 @@ class InvoiceSnapshot:
 	items: tuple[InvoiceLine, ...]
 	# RT-378: the commercial representation ERPNext holds (``None`` when it was not read).
 	representation: PersistedInvoice | None = None
+	# RT-1285: whether the document moves stock and in which direction, for the Stock Ledger check.
+	update_stock: bool = False
+	is_return: bool = False
 
 
 def check_existing(

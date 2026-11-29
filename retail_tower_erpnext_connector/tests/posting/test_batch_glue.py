@@ -41,7 +41,9 @@ _A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 _STORE = "33333333-3333-4333-8333-333333333333"
 _ORIGINAL = "ACC-SINV-2026-00100"
 _NEW = "ACC-SINV-2026-00101"
-_BATCH = {"name": "ITEM-A", "has_batch_no": 1, "has_serial_no": 0}
+_BATCH = {"name": "ITEM-A", "has_batch_no": 1, "has_serial_no": 0, "is_stock_item": 1}
+# RT-1285: a plain stock Item (no batch, no serial): only the Stock Ledger post-write check applies.
+_PLAIN_STOCK = {"name": "ITEM-A", "has_batch_no": 0, "has_serial_no": 0, "is_stock_item": 1}
 
 
 class _Logger:
@@ -89,7 +91,17 @@ class _Invoice:
 class _Frappe(types.ModuleType):
 	"""ERPNext as the glue reads it. ``posted`` is what submit wrote for row 1 (Batch, stock qty)."""
 
-	def __init__(self, *, flags=_BATCH, batch_item="ITEM-A", original_bundle="SABB-0", posted=("B1", None)):
+	def __init__(
+		self,
+		*,
+		flags=_BATCH,
+		batch_item="ITEM-A",
+		original_bundle="SABB-0",
+		posted=("B1", None),
+		sle=None,
+		ledger=None,
+		packed=False,
+	):
 		super().__init__("frappe")
 		self.ValidationError = type("ValidationError", (Exception,), {})
 		self.exceptions = types.SimpleNamespace(
@@ -109,6 +121,10 @@ class _Frappe(types.ModuleType):
 			posted,
 		)
 		self.submit_error = None
+		# RT-1285: fields to override on the Stock Ledger Entry submit wrote for row 1 (a wrong warehouse or quantity).
+		self.sle = dict(sle or {})
+		# RT-1285 review: a ledger to return instead of the one row-1 SLE, and a Product Bundle (packed items).
+		self.ledger, self.packed = ledger, packed
 		self.db = types.SimpleNamespace(
 			get_value=self._get_value,
 			get_single_value=lambda doctype, field: "RT Company",
@@ -143,12 +159,18 @@ class _Frappe(types.ModuleType):
 			return [{"name": "B1", "item": self.batch_item}]
 		if doctype == "Sales Invoice Item":
 			return self._invoice_rows(filters)
+		if doctype == "Packed Item":
+			return [{"name": "packed-1"}] if self.packed else []
+		if doctype == "Stock Ledger Entry" and self.ledger is not None:
+			return list(self.ledger)
 		if doctype == "Stock Ledger Entry":
 			return [
 				{
 					"voucher_detail_no": "new-row-1",
 					"actual_qty": self._moved(),
 					"serial_and_batch_bundle": "SABB-1",
+					"warehouse": self._row_warehouse(),
+					**self.sle,
 				}
 			]
 		if doctype == "Serial and Batch Entry":
@@ -176,13 +198,29 @@ class _Frappe(types.ModuleType):
 				}
 			]
 		assert filters.get("parent") == _NEW  # the submitted invoice, read back for verification
-		stock_qty = float(
-			self.payloads[-1]["items"][0]["qty"]
-		)  # the row as sent: + for a sale, - for a credit note
-		return [{"name": "new-row-1", "idx": 1, "stock_qty": stock_qty, "serial_and_batch_bundle": "SABB-1"}]
+		# the row as sent: + for a sale, - for a credit note (2 units for an existing invoice on a replay)
+		stock_qty = float(self.payloads[-1]["items"][0]["qty"]) if self.payloads else 2.0
+		return [
+			{
+				"name": "new-row-1",
+				"idx": 1,
+				"item_code": "ITEM-A",
+				"stock_qty": stock_qty,
+				"warehouse": self._row_warehouse(),
+				"serial_and_batch_bundle": "SABB-1",
+			}
+		]
+
+	def _row_warehouse(self):
+		"""The warehouse the row was built with (the frozen ref, the store map, or the original row's)."""
+		if not self.payloads:
+			return "Map WH"
+		return self.payloads[-1]["items"][0].get("warehouse")
 
 	def _moved(self):
 		"""The signed stock quantity submit moved for row 1 (out for a sale, in for a credit note)."""
+		if not self.payloads:  # an existing invoice read on a replay: a 2-unit sale
+			return self.posted[1] if self.posted[1] is not None else -2.0
 		payload = self.payloads[-1]
 		qty = float(payload["items"][0]["qty"])
 		return self.posted[1] if self.posted[1] is not None else -qty
@@ -396,11 +434,13 @@ class TestBatchSale:
 		assert fake.payloads == []
 
 	def test_an_untracked_sale_reads_no_batch_evidence(self, load_glue):
-		fake = _Frappe(flags={"name": "ITEM-A", "has_batch_no": 0, "has_serial_no": 0})
+		fake = _Frappe(flags=_PLAIN_STOCK)
 		outcome, _client, _store = _post(load_glue(fake), _sale(trackingMode="none", erpnextBatchRef=None))
 		assert outcome == "posted"
 		assert "batch_no" not in fake.payloads[0]["items"][0]
-		assert set(fake.reads) == {"Item"}
+		# No Batch master and no bundle is read; RT-1285 reads the rows and the Stock Ledger for every stock sale.
+		assert not {"Batch", "Serial and Batch Entry"} & set(fake.reads)
+		assert {"Item", "Sales Invoice Item", "Stock Ledger Entry"} <= set(fake.reads)
 
 	def test_a_replay_inserts_nothing(self, load_glue):
 		# (b) a replay adds no Stock Ledger Entry: the Posting Log replay guard answers before any build.
@@ -442,3 +482,155 @@ class TestBatchReturn:
 		outcome, client, _store = _post(load_glue(fake), work_item)
 		_rejected(client, outcome, "ReturnLineMismatch:")
 		assert fake.payloads == []
+
+
+class TestStockLedgerCheck:
+	"""RT-1285 (RT-293 Gate 8 (a), G8-3 / G8-4): every stock row's Stock Ledger Entry is checked, not only batch rows."""
+
+	def _plain_sale(self):
+		return _sale(trackingMode="none", erpnextBatchRef=None)
+
+	def test_a_plain_stock_sale_is_verified_against_the_ledger_and_posted(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK)
+		outcome, client, store = _post(load_glue(fake), self._plain_sale())
+		assert outcome == "posted" and client.acks[0]["outcome"] == "posted"
+		assert "Stock Ledger Entry" in fake.reads
+		assert fake.events == ["savepoint", "insert", "submit", "reload", "commit"] and len(store.writes) == 1
+
+	@pytest.mark.parametrize(
+		("sle", "message"),
+		[
+			({"actual_qty": -1.0}, "StockLedgerMismatch: row 1: the Stock Ledger Entry moved -1"),
+			({"actual_qty": 2.0}, "StockLedgerMismatch: row 1: the Stock Ledger Entry moved 2, expected -2"),
+			(
+				{"warehouse": "Other WH"},
+				"StockLedgerMismatch: row 1: the Stock Ledger Entry is on 'Other WH'",
+			),
+		],
+	)
+	def test_an_in_savepoint_mismatch_rolls_back_and_is_validation(self, load_glue, sle, message):
+		fake = _Frappe(flags=_PLAIN_STOCK, sle=sle)
+		outcome, client, store = _post(load_glue(fake), self._plain_sale())
+		_rejected(client, outcome, message)
+		assert fake.events == ["savepoint", "insert", "submit", "rollback"] and store.writes == []
+
+	def test_a_batch_row_also_gets_the_ledger_check(self, load_glue):
+		# The RT-452 bundle check is unchanged; a wrong warehouse on a batch row's SLE is caught by RT-1285.
+		fake = _Frappe(sle={"warehouse": "Other WH"})
+		outcome, client, _store = _post(load_glue(fake), _sale())
+		_rejected(client, outcome, "StockLedgerMismatch:")
+
+	def test_a_plain_return_is_verified_inward(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, original_bundle=None)
+		outcome, client, _store = _post(load_glue(fake), _return(trackingMode="none", erpnextBatchRef=None))
+		assert outcome == "posted" and client.acks[0]["outcome"] == "posted"
+		assert "Stock Ledger Entry" in fake.reads
+
+	def _replay(self, load_glue, fake):
+		"""A re-offer of an invoice already on ERPNext: its identity and representation match (stubbed), so the
+		Stock Ledger read decides. The snapshot is the existing invoice as read once by ``get_doc``."""
+		existing = c.ErpnextDocumentRef(doctype="Sales Invoice", name=_NEW)
+		glue = load_glue(fake)
+		snapshot = glue.InvoiceSnapshot(docstatus=1, items=(), update_stock=True, is_return=False)
+		glue._invoice_snapshot = lambda document_ref: snapshot
+		glue._existing_representation_mismatch = lambda *_: None
+		return _post(glue, self._plain_sale(), store=_Store(existing=existing))
+
+	def _replay_reading_the_real_snapshot(self, load_glue, fake, *, update_stock, is_return):
+		"""As :meth:`_replay`, but ``_invoice_snapshot`` runs for real on the persisted invoice ``get_doc`` returns,
+		so a flag it drops changes the outcome (CodeRabbit #943)."""
+		persisted = {"docstatus": 1, "items": [], "update_stock": update_stock, "is_return": is_return}
+		new_invoice = fake.get_doc
+
+		def get_doc(payload, name=None):
+			if name is None:
+				return new_invoice(payload)
+			assert (payload, name) == ("Sales Invoice", _NEW)
+			return types.SimpleNamespace(get=persisted.get)
+
+		fake.get_doc = get_doc
+		existing = c.ErpnextDocumentRef(doctype="Sales Invoice", name=_NEW)
+		glue = load_glue(fake)
+		glue._existing_representation_mismatch = lambda *_: None
+		return glue, _post(glue, self._plain_sale(), store=_Store(existing=existing))
+
+	@pytest.mark.parametrize(("update_stock", "is_return"), [(1, 0), (1, 1), (0, 0)])
+	def test_the_snapshot_reads_the_stock_flags_of_the_persisted_invoice(
+		self, load_glue, update_stock, is_return
+	):
+		glue, _ = self._replay_reading_the_real_snapshot(
+			load_glue, _Frappe(flags=_PLAIN_STOCK), update_stock=update_stock, is_return=is_return
+		)
+		snapshot = glue._invoice_snapshot(c.ErpnextDocumentRef(doctype="Sales Invoice", name=_NEW))
+		assert (snapshot.update_stock, snapshot.is_return) == (bool(update_stock), bool(is_return))
+
+	def test_a_replayed_sale_with_an_inward_entry_is_caught_through_the_real_snapshot(self, load_glue):
+		# update_stock read as False would skip the check and ack posted.
+		fake = _Frappe(flags=_PLAIN_STOCK, sle={"actual_qty": 2.0})
+		_glue, (outcome, client, _store) = self._replay_reading_the_real_snapshot(
+			load_glue, fake, update_stock=1, is_return=0
+		)
+		assert outcome == "reconciliation_required"
+		assert client.acks[0]["reason"]["message"].startswith(
+			"stock_ledger: row 1: the Stock Ledger Entry moved 2"
+		)
+
+	def test_a_replayed_return_is_verified_inward_through_the_real_snapshot(self, load_glue):
+		# is_return read as False would expect -2 and ack reconciliation_required.
+		fake = _Frappe(flags=_PLAIN_STOCK, sle={"actual_qty": 2.0})
+		_glue, (outcome, _client, _store) = self._replay_reading_the_real_snapshot(
+			load_glue, fake, update_stock=1, is_return=1
+		)
+		assert outcome == "posted"
+
+	def test_a_replay_of_a_persisted_mismatching_invoice_acks_reconciliation_without_mutating_it(
+		self, load_glue
+	):
+		fake = _Frappe(flags=_PLAIN_STOCK, sle={"actual_qty": -1.0})
+		outcome, client, store = self._replay(load_glue, fake)
+		assert outcome == "reconciliation_required"
+		(ack,) = client.acks
+		assert ack["documentRef"] == {"doctype": "Sales Invoice", "name": _NEW}
+		assert ack["reason"]["message"].startswith("stock_ledger: row 1:")
+		# Never insert, submit, roll back or cancel a persisted document to hide the mismatch (893).
+		assert fake.payloads == [] and not {"insert", "submit", "rollback", "cancel"} & set(fake.events)
+		assert store.writes == []
+
+	def test_a_replay_of_a_matching_persisted_invoice_acks_posted(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK)
+		outcome, _client, _store = self._replay(load_glue, fake)
+		assert outcome == "posted"
+
+	def test_a_replay_whose_ledger_cannot_be_read_is_transient(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK)
+		real_get_all = fake.get_all
+
+		def get_all(doctype, **kwargs):
+			if doctype == "Stock Ledger Entry":
+				raise TimeoutError("Lock wait timeout exceeded")
+			return real_get_all(doctype, **kwargs)
+
+		fake.get_all = get_all
+		outcome, _client, _store = self._replay(load_glue, fake)
+		assert outcome == "failed_transient"
+
+	def test_a_replay_tolerates_a_stock_row_with_no_entry_its_item_flag_may_have_changed(self, load_glue):
+		# RT-1285 review: an Item made a stock Item after the sale left that row with no SLE, legitimately.
+		fake = _Frappe(flags=_PLAIN_STOCK, ledger=[])
+		outcome, _client, _store = self._replay(load_glue, fake)
+		assert outcome == "posted"
+
+	def test_a_new_sale_with_no_entry_for_a_stock_row_still_rolls_back(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, ledger=[])
+		outcome, client, _store = _post(load_glue(fake), self._plain_sale())
+		_rejected(client, outcome, "StockLedgerMismatch: row 1: 0 Stock Ledger Entries")
+
+	def test_a_product_bundle_invoice_keeps_its_behaviour_and_is_not_ledger_checked(self, load_glue):
+		# RT-1285 review: ERPNext writes a bundle's SLEs for its packed items, not the invoice row. Until a bench run
+		# proves which row they name, an invoice with packed items is posted as before (known limit, PR body).
+		fake = _Frappe(
+			flags=_PLAIN_STOCK, packed=True, ledger=[{"voucher_detail_no": "packed-1", "actual_qty": -2.0}]
+		)
+		outcome, client, _store = _post(load_glue(fake), self._plain_sale())
+		assert outcome == "posted" and client.acks[0]["outcome"] == "posted"
+		assert "Packed Item" in fake.reads
