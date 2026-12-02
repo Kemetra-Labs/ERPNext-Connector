@@ -380,7 +380,7 @@ Scope:
 - Staging upgrade workflow.
 - Backup and restore steps.
 - Connector regression checklist.
-- Rollback policy.
+- Rollback policy. Generic rollback and restore guidance here is superseded by the deploy rule in [deploy/README.md](deploy/README.md) (RT-927): a database restore is allowed only before the scheduler resumes; after that, forward-fix with a corrected image.
 - Compatibility matrix.
 
 Exit criteria:
