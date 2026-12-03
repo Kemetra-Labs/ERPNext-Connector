@@ -58,7 +58,8 @@ class _InvoicePort(_Port):
 		assert name == _PR
 		return list(self.lines)
 
-	def submit_checked(self, payload, check):
+	def submit_checked(self, payload, check, settle_to=None):
+		self.settled_to = settle_to
 		if self.submit_error is not None:
 			self.invoices = self.docs_after_duplicate
 			raise self.submit_error
@@ -229,10 +230,20 @@ class TestVatAndTotals:
 		assert _run(port)[0] == "failed_transient"
 
 	@pytest.mark.parametrize("grand_total", ["119.71", "119.69", "119.70"])
-	def test_erpnext_total_within_a_cent_per_line_posts(self, grand_total):
+	def test_erpnext_total_within_a_cent_per_line_posts_settled_to_the_supplier_total(self, grand_total):
 		port = _InvoicePort()
 		port.grand_total = grand_total
 		assert _run(port)[0] == "posted"
+		assert (
+			port.settled_to == "119.70"
+		)  # the invoice owes the supplier's stated total (owner decision, option A)
+
+	def test_a_posted_total_that_is_not_the_supplier_total_is_reconciled(self):
+		port = _InvoicePort()
+		port.totals = pif.InvoiceTotals("119.69", "119.69")
+		outcome, client, _ = _run(port)
+		assert outcome == "reconciliation_required"
+		assert "supplier total is 119.70" in client.last["reason"]["message"]
 
 	def test_erpnext_total_beyond_the_tolerance_is_refused_before_submit(self):
 		port = _InvoicePort()

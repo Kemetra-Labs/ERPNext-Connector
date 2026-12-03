@@ -52,6 +52,10 @@ class _ReturnPort(_Port):
 		self.totals = pif.InvoiceTotals("-19.95", "-19.95")
 		self.made: list[tuple[str, str, dict, dict]] = []
 		self.fail_on: str | None = None
+		self.rows_of: dict[str, dict[str, str]] = {
+			pf.PURCHASE_RECEIPT: {"pr-row-1": "2"},
+			pif.PURCHASE_INVOICE: {"pi-row-1": "2"},
+		}
 
 	def existing_documents(self, doctype, source_system, external_id):
 		return list(self.by_key.get((doctype, external_id), []))
@@ -66,6 +70,7 @@ class _ReturnPort(_Port):
 
 	def make_return(self, doctype, against, qty_by_row, header):
 		self.made.append((doctype, against, dict(qty_by_row), dict(header)))
+		self.rows_of[doctype] = dict(qty_by_row)
 		return {"doctype": doctype, "is_return": 1, "return_against": against, **header}
 
 	def submit(self, payload):
@@ -79,6 +84,9 @@ class _ReturnPort(_Port):
 
 	def invoice_totals(self, name):
 		return self.totals
+
+	def return_rows(self, doctype, name):
+		return dict(self.rows_of[doctype])
 
 
 def _item(invoice: bool = False, mutate=None) -> c.PostingWorkItem:
@@ -156,6 +164,30 @@ class TestReceiptReturn:
 		outcome, client = _run(port)
 		assert outcome == "reconciliation_required" and port.made == []
 		assert "MAT-PRE-2026-00099" in client.last["reason"]["message"]
+
+	@pytest.mark.parametrize(
+		"rows, why",
+		[
+			({"pr-row-9": "2"}, "pr-row-1 is not returned"),
+			({"pr-row-1": "1"}, "returned 1, the intent returns 2"),
+		],
+	)
+	def test_an_existing_return_of_other_rows_or_quantities_is_reconciled(self, rows, why):
+		port = _ReturnPort()
+		port.by_key[(pf.PURCHASE_RECEIPT, _KEY)] = [_doc(_PR_RET, return_against=_PR)]
+		port.rows_of[pf.PURCHASE_RECEIPT] = rows
+		outcome, client = _run(port)
+		assert outcome == "reconciliation_required" and port.made == []
+		assert why in client.last["reason"]["message"]
+
+	def test_an_existing_debit_note_of_other_rows_is_reconciled(self):
+		port = _ReturnPort()
+		port.by_key[(pf.PURCHASE_RECEIPT, _KEY)] = [_doc(_PR_RET, return_against=_PR)]
+		port.by_key[(pif.PURCHASE_INVOICE, _KEY)] = [_doc(_PI_RET, return_against=_PI)]
+		port.rows_of[pif.PURCHASE_INVOICE] = {"pi-row-1": "3"}
+		outcome, client = _run(port, _item(invoice=True))
+		assert outcome == "reconciliation_required" and port.made == []
+		assert client.last["documentRef"]["name"] == _PI_RET
 
 	def test_a_return_from_another_warehouse_is_refused_before_anything_is_written(self):
 		port = _ReturnPort()

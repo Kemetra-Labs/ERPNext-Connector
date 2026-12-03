@@ -64,6 +64,10 @@ class PurchaseReturnPort(PurchaseErpPort, Protocol):
 
 	def invoice_totals(self, name: str) -> InvoiceTotals: ...
 
+	def return_rows(self, doctype: str, name: str) -> dict[str, str]:
+		"""A return document's original-row links and the (positive) quantity returned against each."""
+		...
+
 
 @dataclass(frozen=True)
 class _Plan:
@@ -304,9 +308,25 @@ def _post_one(
 	return _verified(port, ref, plan, acker, " on the existing document")
 
 
+def return_rows_problem(want: dict[str, str], got: dict[str, str]) -> str | None:
+	"""The return goes against exactly the planned original rows, each at the planned quantity."""
+	for row in sorted(set(want) | set(got)):
+		if row not in got:
+			return f"original row {row} is not returned"
+		if row not in want:
+			return f"original row {row} is returned but not in the intent"
+		if Decimal(got[row]) != Decimal(want[row]):
+			return f"original row {row} is returned {got[row]}, the intent returns {want[row]}"
+	return None
+
+
 def _verified(
 	port: PurchaseReturnPort, ref: ErpnextDocumentRef, plan: _Plan, acker: _Acker, where: str
 ) -> ErpnextDocumentRef | str:
+	want = plan.receipt_rows if ref.doctype == PURCHASE_RECEIPT else plan.invoice_rows
+	problem = return_rows_problem(want, port.return_rows(ref.doctype, ref.name))
+	if problem:
+		return acker.reconcile(ref, f"verification failed{where}: {problem}")
 	if ref.doctype == PURCHASE_RECEIPT:
 		problem = ledger_qty_problem(plan.expected, port.read_back(PURCHASE_RECEIPT, ref.name))
 	else:

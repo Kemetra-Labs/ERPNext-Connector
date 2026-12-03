@@ -141,7 +141,7 @@ class TestPurchaseReceiptOnBench(unittest.TestCase):
 			}
 		)
 
-	def _invoice_item(self):
+	def _invoice_item(self, supplier_total="119.70"):
 		from retail_tower_erpnext_connector.connector.posting import contracts as c
 
 		receipt = self._work_item().purchase_receipt
@@ -167,7 +167,7 @@ class TestPurchaseReceiptOnBench(unittest.TestCase):
 					"recordedAt": "2026-12-03T11:00:00Z",
 					"currencyCode": receipt.currency_code,
 					"vatApplies": True,
-					"supplierTotal": "119.70",
+					"supplierTotal": supplier_total,
 					"againstReceipts": [f"goods_receipt:{RECEIPT_REF}"],
 					"lines": [
 						{
@@ -182,6 +182,21 @@ class TestPurchaseReceiptOnBench(unittest.TestCase):
 				},
 			}
 		)
+
+	def test_an_invoice_a_cent_off_erpnext_owes_the_supplier_total_and_books_the_cent_to_round_off(self):
+		from retail_tower_erpnext_connector.provisioner import site_ops
+
+		site_ops.ensure_vat({"company": self.company, "registered": True})
+		store = _Store()
+		self.assertEqual(self._post(store)[0], "posted")
+		outcome, ack = self._post(store, self._invoice_item("119.71"))  # ERPNext computes 119.70
+		self.assertEqual(outcome, "posted", ack)
+		invoice = frappe.get_doc("Purchase Invoice", ack["documentRef"]["name"])
+		round_off = frappe.db.get_value("Company", self.company, "round_off_account")
+		rows = [(t.charge_type, t.account_head, Decimal(str(t.tax_amount))) for t in invoice.taxes]
+		print(f"RT-1692 bench PI settled: grand_total={invoice.grand_total} taxes={rows}")
+		self.assertEqual(Decimal(str(invoice.grand_total)), Decimal("119.71"))
+		self.assertIn(("Actual", round_off, Decimal("0.01")), rows)
 
 	def _post(self, store, item=None):
 		from retail_tower_erpnext_connector.connector.posting.frappe_purchase_port import FrappePurchasePort

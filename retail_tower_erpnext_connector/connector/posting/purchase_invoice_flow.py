@@ -81,7 +81,12 @@ class PurchaseInvoicePort(PurchaseErpPort, Protocol):
 
 	def receipt_lines(self, name: str) -> list[ReceiptLine]: ...
 
-	def submit_checked(self, payload: dict, check: Callable[[str], str | None]) -> str: ...
+	def submit_checked(
+		self, payload: dict, check: Callable[[str], str | None], settle_to: str | None = None
+	) -> str:
+		"""Insert the Draft, judge its grand total with ``check``, then (``settle_to``) bring the grand total to
+		exactly that amount with a rounding row before submitting."""
+		...
 
 	def invoice_totals(self, name: str) -> InvoiceTotals: ...
 
@@ -189,11 +194,17 @@ def build_invoice(
 	return payload
 
 
-def invoice_verification_problem(totals: InvoiceTotals, supplier_total: str, line_count: int) -> str | None:
-	"""The Supplier is credited with exactly the grand total, and that total is the supplier's (within tolerance)."""
+def invoice_verification_problem(totals: InvoiceTotals, supplier_total: str) -> str | None:
+	"""The Supplier is credited with exactly the grand total, and that total is exactly the supplier's.
+
+	Owner decision 2026-12-03 (option A, accountant sign-off pending): the invoice owes what the supplier's document
+	says; ERPNext's per-line VAT rounding difference (within the tolerance) goes to the Company's Round Off account,
+	so a payment of the stated total settles it."""
 	if Decimal(totals.payable) != Decimal(totals.grand_total):
 		return f"the Supplier is credited {totals.payable}, the grand total is {totals.grand_total}"
-	return total_problem(totals.grand_total, supplier_total, line_count)
+	if Decimal(totals.grand_total) != Decimal(supplier_total):
+		return f"the grand total is {totals.grand_total}, the supplier total is {supplier_total}"
+	return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -246,7 +257,9 @@ def post_invoice(
 	)
 	try:
 		name = port.submit_checked(
-			payload, lambda grand_total: total_problem(grand_total, body.supplier_total, len(body.lines))
+			payload,
+			lambda grand_total: total_problem(grand_total, body.supplier_total, len(body.lines)),
+			body.supplier_total,
 		)
 	except PurchaseDuplicateProvenance:
 		docs = port.existing_documents(PURCHASE_INVOICE, work_item.source_system, work_item.external_id)
@@ -332,7 +345,7 @@ def _posted_receipt(
 
 
 def _verification_problem(port: PurchaseInvoicePort, name: str, body: PurchaseInvoicePosting) -> str | None:
-	problem = invoice_verification_problem(port.invoice_totals(name), body.supplier_total, len(body.lines))
+	problem = invoice_verification_problem(port.invoice_totals(name), body.supplier_total)
 	if problem or body.basis != "direct":
 		return problem
 	rows = tuple(

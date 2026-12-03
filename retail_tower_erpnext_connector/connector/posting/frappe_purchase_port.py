@@ -282,6 +282,17 @@ class FrappePurchasePort:
 		]
 
 	@_reads
+	def return_rows(self, doctype: str, name: str) -> dict[str, str]:
+		link = "purchase_receipt_item" if doctype == PURCHASE_RECEIPT else "purchase_invoice_item"
+		returned: dict[str, Decimal] = {}
+		for r in frappe.get_all(_ITEM_TABLE[doctype], filters={"parent": name}, fields=[link, "qty"]):
+			key = r[link] or ""
+			returned[key] = returned.get(key, Decimal(0)) - Decimal(
+				str(r["qty"])
+			)  # a return's qty is negative
+		return {row: str(qty) for row, qty in returned.items()}
+
+	@_reads
 	def make_return(self, doctype: str, against: str, qty_by_row: dict[str, str], header: dict) -> dict:
 		"""ERPNext's own return of ``against`` (rows, rates and taxes mapped by ``make_return_doc``), keeping only
 		the returned rows at the returned quantity. Nothing is written here."""
@@ -389,14 +400,16 @@ class FrappePurchasePort:
 		No total is read: a Payment Entry has no ``grand_total``."""
 		return self.submit_checked(payload, None)
 
-	def submit_checked(self, payload: dict, check) -> str:
-		"""Insert the Draft, let ``check`` (when given) judge ERPNext's own grand total, then submit; any failure
-		rolls back."""
+	def submit_checked(self, payload: dict, check, settle_to: str | None = None) -> str:
+		"""Insert the Draft, let ``check`` (when given) judge ERPNext's own grand total, bring it to exactly
+		``settle_to`` (when given) with a rounding row, then submit; any failure rolls back."""
 		frappe.db.savepoint(_SAVEPOINT)
 		try:
 			doc = frappe.get_doc(payload)
 			doc.insert()
 			problem = check(str(doc.grand_total)) if check is not None else None
+			if not problem and settle_to is not None:
+				problem = self._settle(doc, Decimal(settle_to))
 			if not problem:
 				doc.submit()
 				return doc.name
@@ -405,6 +418,35 @@ class FrappePurchasePort:
 			raise self._typed(exc) from exc
 		self._rollback()  # the Draft is never left behind: nothing was posted
 		raise PurchaseRefused("total_mismatch", problem)
+
+	def _settle(self, doc, target: Decimal) -> str | None:
+		"""Owner decision 2026-12-03 (option A, accountant sign-off pending): the invoice owes the supplier's stated
+		total. ERPNext's rounding difference (already within the tolerance) becomes one Actual row on the Company's
+		Round Off account, as ERPNext itself books rounding."""
+		difference = target - Decimal(str(doc.grand_total))
+		if difference == 0:
+			return None
+		account, cost_center = frappe.get_cached_value(
+			"Company", doc.company, ["round_off_account", "round_off_cost_center"]
+		)
+		if not account:
+			raise PurchaseRefused("unmapped_bucket", f"Company {doc.company!r} has no Round Off account")
+		doc.append(
+			"taxes",
+			{
+				"charge_type": "Actual",
+				"category": "Total",
+				"add_deduct_tax": "Add" if difference > 0 else "Deduct",
+				"account_head": account,
+				"cost_center": cost_center,
+				"description": "Rounding to the supplier's invoice total",
+				"tax_amount": float(abs(difference)),
+			},
+		)
+		doc.save()
+		if Decimal(str(doc.grand_total)) != target:
+			return f"the grand total is {doc.grand_total} after rounding, the supplier total is {target}"
+		return None
 
 	@_reads
 	def invoice_totals(self, name: str) -> InvoiceTotals:
@@ -429,6 +471,8 @@ class FrappePurchasePort:
 			frappe.db.rollback()  # a deadlock victim loses the savepoint with its transaction
 
 	def _typed(self, exc: BaseException) -> BaseException:
+		if isinstance(exc, PurchaseRefused):
+			return exc  # already typed (a refusal raised while the Draft was being settled)
 		if isinstance(exc, _transient_exceptions()):
 			return PurchaseTransient(str(exc))
 		if isinstance(exc, _dup_provenance_exceptions()):
