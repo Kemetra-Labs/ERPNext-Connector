@@ -74,6 +74,20 @@ TRANSFER_CUSTOM_FIELDS = (
 	"Stock Entry Detail-rt_transfer_line_ref",
 )
 
+# RT-1692: the purchase documents' provenance fields, the purchase line field of their rows and the Supplier
+# mirror key. NOT in REQUIRED_CUSTOM_FIELDS: only the four purchase kinds pause without them.
+PURCHASE_CUSTOM_FIELDS = (
+	"Purchase Receipt-rt_source_system",
+	"Purchase Receipt-rt_external_id",
+	"Purchase Invoice-rt_source_system",
+	"Purchase Invoice-rt_external_id",
+	"Payment Entry-rt_source_system",
+	"Payment Entry-rt_external_id",
+	"Purchase Receipt Item-rt_line_ref",
+	"Purchase Invoice Item-rt_line_ref",
+	"Supplier-rt_supplier_ref",
+)
+
 # ISO 4217 minor units for the currencies a Retail Tower tenant may post in. An unknown currency is
 # critical (never guessed): add it here when a tenant needs it.
 ISO_MINOR_UNITS = {

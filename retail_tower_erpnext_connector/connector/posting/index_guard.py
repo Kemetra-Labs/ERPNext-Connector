@@ -44,6 +44,17 @@ TRANSFER_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+# RT-1692: the purchase kinds' own exactly-once indexes (and the one Supplier per Retail Tower supplier). NOT
+# part of the other sets: a site without them keeps posting sales, counts and transfers, and only pauses the
+# four purchase kinds (``failed_transient``). Kept IN SYNC with patches.purchase_unique_provenance.INDEXES.
+PURCHASE_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+	("Purchase Receipt", "unique_rt_pr_provenance", ("rt_source_system", "rt_external_id")),
+	("Purchase Invoice", "unique_rt_pi_provenance", ("rt_source_system", "rt_external_id")),
+	("Payment Entry", "unique_rt_pe_provenance", ("rt_source_system", "rt_external_id")),
+	("Supplier", "rt_supplier_ref", ("rt_supplier_ref",)),
+)
+
+
 @dataclass(frozen=True)
 class GuardResult:
 	"""``ok`` only when every required index is present; ``missing`` names the absent ones."""

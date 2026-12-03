@@ -137,6 +137,33 @@ def _create_stock_entry_index() -> None:
 	frappe.db.add_unique("Stock Entry", list(STOCK_ENTRY_COLUMNS), constraint_name=STOCK_ENTRY_INDEX)
 
 
+def ensure_purchase_indexes() -> None:
+	"""Idempotently ensure the purchase provenance Custom Fields and the four purchase indexes (RT-1692).
+
+	Same path and preflight as the Stock Entry index: duplicate keys make the migrate fail loud and the index
+	is never created over them.
+	"""
+	from retail_tower_erpnext_connector.patches import purchase_unique_provenance as patch
+
+	for doctype, index, columns in patch.INDEXES:
+		_ensure(
+			doctype, index, columns, lambda d=doctype, i=index, c=columns: _create_purchase_index(d, i, c)
+		)
+
+
+def _create_purchase_index(doctype: str, index: str, columns: tuple[str, ...]) -> None:
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	from retail_tower_erpnext_connector.patches import purchase_unique_provenance as patch
+
+	create_custom_fields(patch._INDEXED_FIELDS, ignore_validate=True)
+	frappe.db.commit()
+	duplicates = patch.duplicate_rows(doctype, columns)
+	if duplicates:
+		raise G5IndexError(patch.duplicate_message(doctype, columns, duplicates))
+	frappe.db.add_unique(doctype, list(columns), constraint_name=index)
+
+
 def ensure_g5_indexes() -> None:
 	"""Ensure both Gate G5 indexes (install + every migrate)."""
 	ensure_posting_log_index()
@@ -147,6 +174,7 @@ def after_install() -> None:
 	ensure_g5_indexes()
 	ensure_stock_reconciliation_index()
 	ensure_stock_entry_index()
+	ensure_purchase_indexes()
 	ensure_give_back_item()
 
 
@@ -154,6 +182,7 @@ def after_migrate() -> None:
 	ensure_g5_indexes()
 	ensure_stock_reconciliation_index()
 	ensure_stock_entry_index()
+	ensure_purchase_indexes()
 	ensure_give_back_item()
 
 

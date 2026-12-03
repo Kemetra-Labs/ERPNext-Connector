@@ -78,9 +78,20 @@ def provenance_id(work_item: PostingWorkItem) -> str:
 	"""
 	if work_item.kind == "reversal":
 		return work_item.work_item_ref
-	if work_item.kind in ("sale_post", "inventory_count", "transfer_dispatch", "transfer_receive"):
+	if work_item.kind in (
+		"sale_post",
+		"inventory_count",
+		"transfer_dispatch",
+		"transfer_receive",
+		"purchase_receipt",
+		"purchase_invoice",
+		"supplier_payment",
+		"purchase_return",
+	):
 		# `inventory_count` (RT-1422): `external_id` IS the provenance key `count:<sessionId>[:<chunk>]`.
 		# The transfer legs (RT-1514): `transfer_dispatch:<transferId>` and `transfer_receipt:<receiptId>` (888, 889).
+		# The purchase kinds (RT-1692): `goods_receipt:`, `supplier_invoice:`, `supplier_payment:`,
+		# `supplier_return:` + the Retail Tower document id, one per document.
 		return work_item.external_id
 	raise ValueError(f"provenance_id: unexpected work-item kind {work_item.kind!r}")
 

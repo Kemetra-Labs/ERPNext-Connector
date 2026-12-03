@@ -15,3 +15,7 @@ retail_tower_erpnext_connector.patches.stock_reconciliation_unique_provenance
 # RT-1514: composite UNIQUE on Stock Entry (rt_source_system, rt_external_id), with a duplicate preflight (fail
 # closed): the transfer_dispatch and transfer_receive legs are exactly-once only while it exists.
 retail_tower_erpnext_connector.patches.stock_entry_unique_provenance
+# RT-1692: UNIQUE provenance on Purchase Receipt, Purchase Invoice and Payment Entry, and on Supplier
+# (rt_supplier_ref), with a duplicate preflight (fail closed): the purchase kinds are exactly-once only while
+# they exist.
+retail_tower_erpnext_connector.patches.purchase_unique_provenance

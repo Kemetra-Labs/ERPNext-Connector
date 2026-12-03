@@ -115,6 +115,9 @@ _VAT_TEMPLATE_TITLE = "RT VAT 14% included"
 _TAX_ROW_FIELDS = ["charge_type", "account_head", "rate", "included_in_print_rate"]
 _SIGNAL_RECOVERED = "posting.recovered"
 
+# RT-1692: the purchase kinds (posting feed 1.19.0-draft), each posted by its own leg (``purchase_posting``).
+PURCHASE_KINDS = frozenset({"purchase_receipt", "purchase_invoice", "supplier_payment", "purchase_return"})
+
 
 def _ack_key(work_item: PostingWorkItem, outcome: str) -> str:
 	"""The connectorAckOutcome Idempotency-Key — required on EVERY ack (012, F-004).
@@ -642,6 +645,14 @@ def post_work_item(
 			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
 		)
 
+	# RT-1692: a purchase kind posts ERPNext's native buying document (Purchase Receipt, Purchase Invoice, Payment
+	# Entry, or the return pair) through its own leg, which does its own Draft-aware provenance lookup. The
+	# heartbeat still holds every purchase kind back until Backend-Core emits them.
+	if work_item.kind in PURCHASE_KINDS:
+		return _post_purchase(
+			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
+		)
+
 	key = key_for(work_item)
 
 	# T041 — idempotent replay: an already-posted key echoes the existing documentRef.
@@ -751,6 +762,30 @@ def _post_transfer(
 		uom_map=uom_map,
 	)
 	_log_signal("posting.transfer", work_item, correlation_id, outcome=outcome)
+	return outcome
+
+
+def _post_purchase(
+	work_item: PostingWorkItem,
+	*,
+	client: PostingFeedClient,
+	store: IdempotencyStore,
+	uom_map: UomMap,
+	correlation_id: str,
+) -> str:
+	"""RT-1692 — post one purchase document (⏳ BENCH-VALIDATION: the port reads and writes ERPNext)."""
+	from .frappe_purchase_port import FrappePurchasePort
+	from .purchase_posting import post_purchase_work_item
+
+	outcome = post_purchase_work_item(
+		work_item,
+		client=client,
+		store=store,
+		port=FrappePurchasePort(),
+		site_tz=frappe.utils.get_system_timezone(),
+		uom_map=uom_map,
+	)
+	_log_signal("posting.purchase", work_item, correlation_id, outcome=outcome)
 	return outcome
 
 

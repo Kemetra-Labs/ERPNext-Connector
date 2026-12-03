@@ -711,6 +711,56 @@ def queue_depth() -> dict:
 
 _SALES_TEMPLATE = "Sales Taxes and Charges Template"
 _EXEMPT_TEMPLATE = "Item Tax Template"
+_PURCHASE_TEMPLATE = "Purchase Taxes and Charges Template"
+
+
+def _observe_tax_account(company: str, account_name: str):
+	import frappe
+
+	return frappe.db.get_value(
+		"Account",
+		{"company": company, "account_name": account_name},
+		["name", "parent_account", "account_type", "tax_rate", "is_group", "disabled"],
+		as_dict=True,
+	)
+
+
+def _is_vat_tax_account(account) -> bool:
+	return bool(
+		account
+		and account.account_type == "Tax"
+		and vat.normalise_rate(account.tax_rate) == vat.RATE
+		and not account.is_group
+		and not account.disabled
+	)
+
+
+def _observe_purchase_rows(template: str) -> tuple:
+	"""The purchase template's rows. A row that is not ``Add`` to ``Total`` is reported with an impossible
+	charge type, so :func:`vat.plan` sees drift and resets the rows."""
+	import frappe
+
+	return tuple(
+		vat.TaxRow(
+			r.charge_type if (r.add_deduct_tax, r.category) == ("Add", "Total") else f"drift:{r.charge_type}",
+			r.account_head,
+			vat.normalise_rate(r.rate),
+			bool(r.included_in_print_rate),
+		)
+		for r in frappe.get_all(
+			"Purchase Taxes and Charges",
+			filters={"parent": template, "parenttype": _PURCHASE_TEMPLATE},
+			fields=[
+				"charge_type",
+				"account_head",
+				"rate",
+				"included_in_print_rate",
+				"add_deduct_tax",
+				"category",
+			],
+			order_by="idx asc",
+		)
+	)
 
 
 def observe_vat(company: str) -> vat.Observed:
@@ -720,11 +770,10 @@ def observe_vat(company: str) -> vat.Observed:
 	parent = frappe.db.get_value(
 		"Account", {"company": company, "account_name": vat.PARENT_ACCOUNT_NAME, "is_group": 1}, "name"
 	)
-	account = frappe.db.get_value(
-		"Account",
-		{"company": company, "account_name": vat.ACCOUNT_NAME},
-		["name", "parent_account", "account_type", "tax_rate", "is_group", "disabled"],
-		as_dict=True,
+	account = _observe_tax_account(company, vat.ACCOUNT_NAME)
+	input_account = _observe_tax_account(company, vat.INPUT_ACCOUNT_NAME)
+	purchase = frappe.db.get_value(
+		_PURCHASE_TEMPLATE, {"company": company, "title": vat.PURCHASE_TEMPLATE_TITLE}, "name"
 	)
 	sales = frappe.db.get_value(
 		_SALES_TEMPLATE,
@@ -767,18 +816,17 @@ def observe_vat(company: str) -> vat.Observed:
 		parent_account=parent,
 		account=account.name if account else None,
 		account_parent=account.parent_account if account else None,
-		account_is_tax=bool(
-			account
-			and account.account_type == "Tax"
-			and vat.normalise_rate(account.tax_rate) == vat.RATE
-			and not account.is_group
-			and not account.disabled
-		),
+		account_is_tax=_is_vat_tax_account(account),
 		sales_template=sales.name if sales else None,
 		sales_rows=sales_rows,
 		sales_template_disabled=bool(sales.disabled) if sales else True,
 		exempt_template=exempt,
 		exempt_rows=exempt_rows,
+		input_account=input_account.name if input_account else None,
+		input_account_parent=input_account.parent_account if input_account else None,
+		input_account_is_tax=_is_vat_tax_account(input_account),
+		purchase_template=purchase,
+		purchase_rows=_observe_purchase_rows(purchase) if purchase else (),
 	)
 
 
@@ -821,13 +869,13 @@ def ensure_vat(args: dict) -> dict:
 	}
 
 
-def _vat_create_account(company: str, o: vat.Observed) -> None:
+def _vat_create_account(company: str, o: vat.Observed, name: str = vat.ACCOUNT_NAME) -> None:
 	import frappe
 
 	frappe.get_doc(
 		{
 			"doctype": "Account",
-			"account_name": vat.ACCOUNT_NAME,
+			"account_name": name,
 			"parent_account": o.parent_account,
 			"company": company,
 			"account_type": "Tax",
@@ -837,12 +885,13 @@ def _vat_create_account(company: str, o: vat.Observed) -> None:
 	).insert(ignore_permissions=True)
 
 
-def _vat_set_account(company: str, o: vat.Observed) -> None:
+def _vat_set_account(company: str, o: vat.Observed, account: str | None = None) -> None:
 	import frappe
 
-	doc = frappe.get_doc("Account", o.account)
+	account = account or o.account
+	doc = frappe.get_doc("Account", account)
 	if doc.is_group:
-		raise OpError("conflict", f"{o.account} is a group account; it cannot hold VAT postings")
+		raise OpError("conflict", f"{account} is a group account; it cannot hold VAT postings")
 	doc.account_type = "Tax"
 	doc.tax_rate = vat.RATE
 	doc.disabled = 0
@@ -909,6 +958,42 @@ def _vat_set_exempt_rows(company: str, o: vat.Observed) -> None:
 	doc.save(ignore_permissions=True)
 
 
+def _vat_purchase_rows(o: vat.Observed) -> list[dict]:
+	return [
+		{
+			"category": "Total",
+			"add_deduct_tax": "Add",
+			"charge_type": row.charge_type,
+			"account_head": row.account_head,
+			"rate": row.rate,
+			"included_in_print_rate": int(row.included_in_print_rate),
+			"description": vat.ROW_DESCRIPTION,
+		}
+		for row in vat.wanted_purchase_rows(o.input_account)
+	]
+
+
+def _vat_create_purchase_template(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	frappe.get_doc(
+		{
+			"doctype": _PURCHASE_TEMPLATE,
+			"title": vat.PURCHASE_TEMPLATE_TITLE,
+			"company": company,
+			"taxes": _vat_purchase_rows(o),
+		}
+	).insert(ignore_permissions=True)
+
+
+def _vat_set_purchase_rows(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	doc = frappe.get_doc(_PURCHASE_TEMPLATE, o.purchase_template)
+	doc.set("taxes", _vat_purchase_rows(o))
+	doc.save(ignore_permissions=True)
+
+
 def _vat_switch(on: bool):
 	def apply(company: str, o: vat.Observed) -> None:
 		import frappe
@@ -925,6 +1010,10 @@ _VAT_APPLY = {
 	"set_sales_rows": _vat_set_sales_rows,
 	"create_exempt_template": _vat_create_exempt_template,
 	"set_exempt_rows": _vat_set_exempt_rows,
+	"create_input_account": lambda c, o: _vat_create_account(c, o, vat.INPUT_ACCOUNT_NAME),
+	"set_input_account": lambda c, o: _vat_set_account(c, o, o.input_account),
+	"create_purchase_template": _vat_create_purchase_template,
+	"set_purchase_rows": _vat_set_purchase_rows,
 	"enable_sales_template": _vat_switch(True),
 	"disable_sales_template": _vat_switch(False),
 }

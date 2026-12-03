@@ -33,13 +33,22 @@ from ..posting.contracts import WORK_ITEM_KINDS
 from ..text import error_code
 from .back_dated_role import BackDatedRole
 
+# RT-1692: the purchase kinds parse (posting feed 1.19.0-draft) but are not posted by this build yet, and the
+# connector-health contract does not list them yet. Backend-Core emits a kind only to a Connector whose heartbeat
+# lists it, so holding them back here keeps Backend-Core from emitting them. The slice that posts all four (and
+# repins connector-health) empties this set.
+HELD_BACK_KINDS: frozenset[str] = frozenset(
+	{"purchase_receipt", "purchase_invoice", "supplier_payment", "purchase_return"}
+)
+
 
 def advertised_work_item_kinds() -> tuple[str, ...]:
-	"""The ``acceptedWorkItemKinds`` this Connector reports: every kind it accepts.
+	"""The ``acceptedWorkItemKinds`` this Connector reports: every kind it accepts and posts.
 
-	RT-1519: connector-health 1.3.0-draft lists the transfer kinds, so nothing is held back any more.
+	RT-1519: connector-health 1.3.0-draft lists the transfer kinds. RT-1692: the purchase kinds are held back
+	(``HELD_BACK_KINDS``) until this Connector posts them.
 	"""
-	return tuple(sorted(WORK_ITEM_KINDS))
+	return tuple(sorted(WORK_ITEM_KINDS - HELD_BACK_KINDS))
 
 
 # spec-003 substrate: the request_id correlation travels on every call (RT-39).

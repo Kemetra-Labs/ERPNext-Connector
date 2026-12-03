@@ -49,6 +49,17 @@ fixtures = [
 					"Stock Entry-rt_source_system",
 					"Stock Entry-rt_external_id",
 					"Stock Entry Detail-rt_transfer_line_ref",
+					# RT-1692: the provenance of the purchase documents (unique keys), the purchase line a
+					# receipt or invoice row belongs to, and the Retail Tower supplier a Supplier mirrors.
+					"Purchase Receipt-rt_source_system",
+					"Purchase Receipt-rt_external_id",
+					"Purchase Invoice-rt_source_system",
+					"Purchase Invoice-rt_external_id",
+					"Payment Entry-rt_source_system",
+					"Payment Entry-rt_external_id",
+					"Purchase Receipt Item-rt_line_ref",
+					"Purchase Invoice Item-rt_line_ref",
+					"Supplier-rt_supplier_ref",
 				],
 			]
 		],

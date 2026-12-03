@@ -270,5 +270,8 @@ class TestHeartbeatAdvertisement:
 			"transfer_receive",
 		)
 
-	def test_the_advertised_kinds_are_exactly_the_accepted_kinds(self):
-		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS
+	def test_the_advertised_kinds_are_the_accepted_kinds_less_the_held_back_purchase_kinds(self):
+		# RT-1692: the purchase kinds parse but are held back until this Connector posts them.
+		from retail_tower_erpnext_connector.connector.health.heartbeat import HELD_BACK_KINDS
+
+		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS

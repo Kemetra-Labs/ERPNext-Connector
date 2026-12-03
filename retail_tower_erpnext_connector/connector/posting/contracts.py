@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.17.0-draft, including the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.19.0-draft, including the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -36,7 +36,19 @@ OUTCOMES: frozenset[str] = frozenset(
 
 # 012 PostingWorkItem.kind enum.
 WORK_ITEM_KINDS: frozenset[str] = frozenset(
-	{"sale_post", "reversal", "inventory_count", "transfer_dispatch", "transfer_receive"}
+	{
+		"sale_post",
+		"reversal",
+		"inventory_count",
+		"transfer_dispatch",
+		"transfer_receive",
+		# RT-1692 (posting feed 1.19.0-draft). Accepted on the wire, but not advertised in the heartbeat until
+		# this Connector posts all four (connector.health.heartbeat.HELD_BACK_KINDS).
+		"purchase_receipt",
+		"purchase_invoice",
+		"supplier_payment",
+		"purchase_return",
+	}
 )
 
 # 012 ReversalRef.reversalKind enum.
@@ -988,6 +1000,440 @@ class TransferReceivePosting:
 		)
 
 
+# RT-1692 (posting feed 1.19.0-draft): the four purchase bodies (RT-1690 reserved them in 1.18.0-draft). Each
+# is strict (additionalProperties: false): an unknown key is refused, never silently dropped.
+_PURCHASE_MAX_ROWS = 200
+_PURCHASE_SUPPLIER_KEYS = ("supplierRef", "name", "taxRegistrationNumber")
+_PURCHASE_LINE_KEYS = ("lineRef", "erpnextItemRef", "quantity", "unit", "unitCost")
+_PURCHASE_INVOICE_LINE_KEYS = ("lineRef", "receiptLineRef", "erpnextItemRef", "quantity", "unit", "unitCost")
+_PURCHASE_RETURN_LINE_KEYS = ("lineRef", "receiptLineRef", "erpnextItemRef", "quantity", "unit")
+_PURCHASE_RECEIPT_KEYS = (
+	"receiptRef",
+	"storeId",
+	"supplier",
+	"recordedAt",
+	"supplierDeliveryNote",
+	"currencyCode",
+	"warehouseRef",
+	"lines",
+)
+_PURCHASE_INVOICE_KEYS = (
+	"invoiceRef",
+	"basis",
+	"supplier",
+	"supplierInvoiceNumber",
+	"dueDate",
+	"recordedAt",
+	"currencyCode",
+	"vatApplies",
+	"supplierTotal",
+	"againstReceipts",
+	"warehouseRef",
+	"lines",
+)
+_SUPPLIER_PAYMENT_KEYS = (
+	"paymentRef",
+	"supplier",
+	"method",
+	"storeId",
+	"reference",
+	"recordedAt",
+	"currencyCode",
+	"amount",
+	"allocations",
+)
+_SUPPLIER_PAYMENT_ALLOCATION_KEYS = ("invoiceExternalId", "amount")
+_PURCHASE_RETURN_KEYS = (
+	"returnRef",
+	"storeId",
+	"supplier",
+	"recordedAt",
+	"reason",
+	"receiptExternalId",
+	"invoiceExternalId",
+	"warehouseRef",
+	"lines",
+)
+
+
+def _purchase_rows(raw: object, where: str, parse, limit: int = _PURCHASE_MAX_ROWS) -> tuple:  # type: ignore[no-untyped-def]
+	if not isinstance(raw, list) or not 1 <= len(raw) <= limit:
+		raise ValueError(f"{where} must hold 1..{limit} rows")
+	return _parse_list(raw, where, parse)
+
+
+def _purchase_quantity(raw: object, where: str) -> str:
+	"""012 ``PurchaseQuantity``: strictly positive, at most 13 integer and 6 fractional digits."""
+	if not isinstance(raw, str) or not re.fullmatch(
+		r"(?!0+(?:\.0+)?\Z)[0-9]{1,13}(\.[0-9]{1,6})?", raw, re.ASCII
+	):
+		raise ValueError(f"{where}.quantity must be a strictly positive decimal string, got {raw!r}")
+	return raw
+
+
+def _optional_text(wire: Mapping[str, object], field: str, where: str, max_len: int) -> str | None:
+	"""An optional nullable string of at most ``max_len`` characters (absent and null are both ``None``)."""
+	value = wire.get(field)
+	if value is None:
+		return None
+	if not isinstance(value, str) or len(value) > max_len:
+		raise ValueError(f"{where}.{field} must be a string of at most {max_len} characters, got {value!r}")
+	return value
+
+
+def _bounded_str(raw: object, where: str, max_len: int) -> str:
+	if not isinstance(raw, str) or not 1 <= len(raw) <= max_len:
+		raise ValueError(f"{where} must be a string of 1..{max_len} characters")
+	return raw
+
+
+def _currency(raw: object, where: str) -> str:
+	if not isinstance(raw, str) or not re.fullmatch(r"[A-Z]{3}", raw):
+		raise ValueError(f"{where}.currencyCode must be an ISO 4217 code, got {raw!r}")
+	return raw
+
+
+def _positive_amount(wire: Mapping[str, object], field: str, name: str) -> str:
+	value = wire.get(field)
+	if not isinstance(value, str) or not _POSITIVE_DECIMAL_RE.fullmatch(value):
+		raise ValueError(f"{name}.{field} must be a strictly positive exact-decimal string, got {value!r}")
+	return value
+
+
+@dataclass(frozen=True)
+class PurchaseSupplier:
+	"""012 ``PurchaseSupplier`` — the Retail Tower supplier, frozen with the intent; mirrored as an ERPNext Supplier."""
+
+	supplier_ref: str
+	name: str
+	tax_registration_number: str | None
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseSupplier:
+		wire = _require_object(wire, "PurchaseSupplier")
+		_reject_unknown_keys(wire, _PURCHASE_SUPPLIER_KEYS, "PurchaseSupplier", "purchase")
+		tax_id = wire.get("taxRegistrationNumber")
+		if tax_id is not None and (not isinstance(tax_id, str) or not re.fullmatch(r"[0-9]{9}", tax_id)):
+			raise ValueError(
+				f"PurchaseSupplier.taxRegistrationNumber must be 9 digits or null, got {tax_id!r}"
+			)
+		return cls(
+			supplier_ref=_non_empty_str(wire["supplierRef"], "PurchaseSupplier.supplierRef"),
+			name=_bounded_str(wire["name"], "PurchaseSupplier.name", 140),
+			tax_registration_number=tax_id,  # type: ignore[arg-type]
+		)
+
+
+@dataclass(frozen=True)
+class PurchaseLine:
+	"""012 ``PurchaseLine`` — one received quantity at its cost (net of VAT), every ERP reference resolved."""
+
+	line_ref: str
+	item_code: str
+	quantity: str
+	unit: str
+	unit_cost: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseLine:
+		wire = _require_object(wire, "PurchaseLine")
+		_reject_unknown_keys(wire, _PURCHASE_LINE_KEYS, "PurchaseLine", "purchase")
+		item = ErpnextItemRef.from_wire(
+			_require_object(wire["erpnextItemRef"], "PurchaseLine.erpnextItemRef")
+		)
+		return cls(
+			line_ref=_non_empty_str(wire["lineRef"], "PurchaseLine.lineRef"),
+			item_code=item.name,
+			quantity=_purchase_quantity(wire["quantity"], "PurchaseLine"),
+			unit=_bounded_str(wire["unit"], "PurchaseLine.unit", 140),
+			unit_cost=_non_negative_amount(wire, "unitCost", "PurchaseLine"),
+		)
+
+
+@dataclass(frozen=True)
+class PurchaseReceiptPosting:
+	"""012 ``PurchaseReceiptPosting`` — goods received into one store, posted as one Purchase Receipt."""
+
+	receipt_ref: str
+	store_id: str
+	supplier: PurchaseSupplier
+	recorded_at: str
+	supplier_delivery_note: str | None
+	currency_code: str
+	warehouse: str
+	lines: tuple[PurchaseLine, ...]
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseReceiptPosting:
+		wire = _require_object(wire, "PurchaseReceiptPosting")
+		_reject_unknown_keys(wire, _PURCHASE_RECEIPT_KEYS, "PurchaseReceiptPosting", "purchase")
+		warehouse = _parse_warehouse_ref(wire["warehouseRef"], "PurchaseReceiptPosting.warehouseRef")
+		return cls(
+			receipt_ref=_non_empty_str(wire["receiptRef"], "PurchaseReceiptPosting.receiptRef"),
+			store_id=_non_empty_str(wire["storeId"], "PurchaseReceiptPosting.storeId"),
+			supplier=PurchaseSupplier.from_wire(wire["supplier"]),  # type: ignore[arg-type]
+			recorded_at=_non_empty_str(wire["recordedAt"], "PurchaseReceiptPosting.recordedAt"),
+			supplier_delivery_note=_optional_text(
+				wire, "supplierDeliveryNote", "PurchaseReceiptPosting", 140
+			),
+			currency_code=_currency(wire["currencyCode"], "PurchaseReceiptPosting"),
+			warehouse=warehouse["name"],  # type: ignore[index]
+			lines=_purchase_rows(wire["lines"], "PurchaseReceiptPosting.lines", PurchaseLine.from_wire),
+		)
+
+
+@dataclass(frozen=True)
+class PurchaseInvoiceLine:
+	"""012 ``PurchaseInvoiceLine`` — one billed quantity; ``receipt_line_ref`` names its receipt line (basis receipts)."""
+
+	line_ref: str
+	receipt_line_ref: str | None
+	item_code: str
+	quantity: str
+	unit: str
+	unit_cost: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseInvoiceLine:
+		wire = _require_object(wire, "PurchaseInvoiceLine")
+		_reject_unknown_keys(wire, _PURCHASE_INVOICE_LINE_KEYS, "PurchaseInvoiceLine", "purchase")
+		item = ErpnextItemRef.from_wire(
+			_require_object(wire["erpnextItemRef"], "PurchaseInvoiceLine.erpnextItemRef")
+		)
+		receipt_line = wire.get("receiptLineRef")
+		if receipt_line is not None and (not isinstance(receipt_line, str) or not receipt_line):
+			raise ValueError("PurchaseInvoiceLine.receiptLineRef must be a non-empty string or null")
+		return cls(
+			line_ref=_non_empty_str(wire["lineRef"], "PurchaseInvoiceLine.lineRef"),
+			receipt_line_ref=receipt_line,  # type: ignore[arg-type]
+			item_code=item.name,
+			quantity=_purchase_quantity(wire["quantity"], "PurchaseInvoiceLine"),
+			unit=_bounded_str(wire["unit"], "PurchaseInvoiceLine.unit", 140),
+			unit_cost=_non_negative_amount(wire, "unitCost", "PurchaseInvoiceLine"),
+		)
+
+
+@dataclass(frozen=True)
+class PurchaseInvoicePosting:
+	"""012 ``PurchaseInvoicePosting`` — one supplier invoice, posted as one Purchase Invoice.
+
+	``basis`` ``receipts`` bills the named receipts (every line names its receipt line, no warehouse); ``direct``
+	receives and bills in one document (a warehouse, no receipts, no receipt lines). Any other mix is refused.
+	"""
+
+	invoice_ref: str
+	basis: str
+	supplier: PurchaseSupplier
+	supplier_invoice_number: str
+	due_date: str
+	recorded_at: str
+	currency_code: str
+	vat_applies: bool
+	supplier_total: str
+	against_receipts: tuple[str, ...]
+	warehouse: str | None
+	lines: tuple[PurchaseInvoiceLine, ...]
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseInvoicePosting:
+		wire = _require_object(wire, "PurchaseInvoicePosting")
+		_reject_unknown_keys(wire, _PURCHASE_INVOICE_KEYS, "PurchaseInvoicePosting", "purchase")
+		basis = wire["basis"]
+		if basis not in ("receipts", "direct"):
+			raise ValueError(f"PurchaseInvoicePosting.basis must be receipts or direct, got {basis!r}")
+		vat_applies = wire["vatApplies"]
+		if not isinstance(vat_applies, bool):
+			raise ValueError("PurchaseInvoicePosting.vatApplies must be a boolean")
+		raw_receipts = wire.get("againstReceipts")
+		receipts: tuple[str, ...] = ()
+		if raw_receipts is not None:
+			if not isinstance(raw_receipts, list) or len(raw_receipts) > 50:
+				raise ValueError("PurchaseInvoicePosting.againstReceipts must be a list of at most 50 ids")
+			receipts = tuple(
+				_bounded_str(r, "PurchaseInvoicePosting.againstReceipts[]", 200) for r in raw_receipts
+			)
+			if len(set(receipts)) != len(receipts):
+				raise ValueError("PurchaseInvoicePosting.againstReceipts must not repeat a receipt")
+		raw_warehouse = wire.get("warehouseRef")
+		warehouse = (
+			None
+			if raw_warehouse is None
+			else _parse_warehouse_ref(raw_warehouse, "PurchaseInvoicePosting.warehouseRef")["name"]  # type: ignore[index]
+		)
+		lines = _purchase_rows(wire["lines"], "PurchaseInvoicePosting.lines", PurchaseInvoiceLine.from_wire)
+		posting = cls(
+			invoice_ref=_non_empty_str(wire["invoiceRef"], "PurchaseInvoicePosting.invoiceRef"),
+			basis=basis,  # type: ignore[arg-type]
+			supplier=PurchaseSupplier.from_wire(wire["supplier"]),  # type: ignore[arg-type]
+			supplier_invoice_number=_bounded_str(
+				wire["supplierInvoiceNumber"], "PurchaseInvoicePosting.supplierInvoiceNumber", 140
+			),
+			due_date=_non_empty_str(wire["dueDate"], "PurchaseInvoicePosting.dueDate"),
+			recorded_at=_non_empty_str(wire["recordedAt"], "PurchaseInvoicePosting.recordedAt"),
+			currency_code=_currency(wire["currencyCode"], "PurchaseInvoicePosting"),
+			vat_applies=vat_applies,
+			supplier_total=_non_negative_amount(wire, "supplierTotal", "PurchaseInvoicePosting"),
+			against_receipts=receipts,
+			warehouse=warehouse,
+			lines=lines,
+		)
+		posting._check_basis()
+		return posting
+
+	def _check_basis(self) -> None:
+		if self.basis == "receipts":
+			if not self.against_receipts or self.warehouse is not None:
+				raise ValueError("a receipts-basis invoice names its receipts and carries no warehouseRef")
+			if any(line.receipt_line_ref is None for line in self.lines):
+				raise ValueError("every line of a receipts-basis invoice names its receiptLineRef")
+		elif (
+			self.against_receipts
+			or self.warehouse is None
+			or any(line.receipt_line_ref is not None for line in self.lines)
+		):
+			raise ValueError("a direct invoice carries a warehouseRef and no receipts or receipt lines")
+
+
+@dataclass(frozen=True)
+class SupplierPaymentAllocation:
+	"""012 ``SupplierPaymentAllocation`` — the part of a payment allocated to one posted supplier invoice."""
+
+	invoice_external_id: str
+	amount: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> SupplierPaymentAllocation:
+		wire = _require_object(wire, "SupplierPaymentAllocation")
+		_reject_unknown_keys(wire, _SUPPLIER_PAYMENT_ALLOCATION_KEYS, "SupplierPaymentAllocation", "purchase")
+		return cls(
+			invoice_external_id=_bounded_str(
+				wire["invoiceExternalId"], "SupplierPaymentAllocation.invoiceExternalId", 200
+			),
+			amount=_positive_amount(wire, "amount", "SupplierPaymentAllocation"),
+		)
+
+
+@dataclass(frozen=True)
+class SupplierPaymentPosting:
+	"""012 ``SupplierPaymentPosting`` — one payment to a supplier, posted as one Payment Entry (Pay).
+
+	``cash`` pays from the store's cash account and names the store; ``bank_transfer`` pays from the Company's
+	default bank account and names none. The allocations must sum exactly to ``amount``.
+	"""
+
+	payment_ref: str
+	supplier: PurchaseSupplier
+	method: str
+	store_id: str | None
+	reference: str | None
+	recorded_at: str
+	currency_code: str
+	amount: str
+	allocations: tuple[SupplierPaymentAllocation, ...]
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> SupplierPaymentPosting:
+		wire = _require_object(wire, "SupplierPaymentPosting")
+		_reject_unknown_keys(wire, _SUPPLIER_PAYMENT_KEYS, "SupplierPaymentPosting", "purchase")
+		method = wire["method"]
+		if method not in ("cash", "bank_transfer"):
+			raise ValueError(f"SupplierPaymentPosting.method must be cash or bank_transfer, got {method!r}")
+		store_id = wire.get("storeId")
+		if store_id is not None and (not isinstance(store_id, str) or not store_id):
+			raise ValueError("SupplierPaymentPosting.storeId must be a non-empty string or null")
+		if (method == "cash") != (store_id is not None):
+			raise ValueError("a cash payment names its storeId; a bank_transfer names none")
+		amount = _positive_amount(wire, "amount", "SupplierPaymentPosting")
+		allocations = _purchase_rows(
+			wire["allocations"],
+			"SupplierPaymentPosting.allocations",
+			SupplierPaymentAllocation.from_wire,
+			limit=50,
+		)
+		if sum(Decimal(a.amount) for a in allocations) != Decimal(amount):
+			raise ValueError("SupplierPaymentPosting.allocations must sum exactly to amount")
+		if len({a.invoice_external_id for a in allocations}) != len(allocations):
+			raise ValueError("SupplierPaymentPosting.allocations must not repeat an invoice")
+		return cls(
+			payment_ref=_non_empty_str(wire["paymentRef"], "SupplierPaymentPosting.paymentRef"),
+			supplier=PurchaseSupplier.from_wire(wire["supplier"]),  # type: ignore[arg-type]
+			method=method,  # type: ignore[arg-type]
+			store_id=store_id,  # type: ignore[arg-type]
+			reference=_optional_text(wire, "reference", "SupplierPaymentPosting", 140),
+			recorded_at=_non_empty_str(wire["recordedAt"], "SupplierPaymentPosting.recordedAt"),
+			currency_code=_currency(wire["currencyCode"], "SupplierPaymentPosting"),
+			amount=amount,
+			allocations=allocations,
+		)
+
+
+@dataclass(frozen=True)
+class PurchaseReturnLine:
+	"""012 ``PurchaseReturnLine`` — one returned magnitude of a receipt line (posted negative)."""
+
+	line_ref: str
+	receipt_line_ref: str
+	item_code: str
+	quantity: str
+	unit: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseReturnLine:
+		wire = _require_object(wire, "PurchaseReturnLine")
+		_reject_unknown_keys(wire, _PURCHASE_RETURN_LINE_KEYS, "PurchaseReturnLine", "purchase")
+		item = ErpnextItemRef.from_wire(
+			_require_object(wire["erpnextItemRef"], "PurchaseReturnLine.erpnextItemRef")
+		)
+		return cls(
+			line_ref=_non_empty_str(wire["lineRef"], "PurchaseReturnLine.lineRef"),
+			receipt_line_ref=_non_empty_str(wire["receiptLineRef"], "PurchaseReturnLine.receiptLineRef"),
+			item_code=item.name,
+			quantity=_purchase_quantity(wire["quantity"], "PurchaseReturnLine"),
+			unit=_bounded_str(wire["unit"], "PurchaseReturnLine.unit", 140),
+		)
+
+
+@dataclass(frozen=True)
+class PurchaseReturnPosting:
+	"""012 ``PurchaseReturnPosting`` — goods returned to their supplier: a Purchase Receipt return, plus a debit
+	note against the invoice when the receipt was billed (``invoice_external_id``)."""
+
+	return_ref: str
+	store_id: str
+	supplier: PurchaseSupplier
+	recorded_at: str
+	reason: str
+	receipt_external_id: str
+	invoice_external_id: str | None
+	warehouse: str
+	lines: tuple[PurchaseReturnLine, ...]
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseReturnPosting:
+		wire = _require_object(wire, "PurchaseReturnPosting")
+		_reject_unknown_keys(wire, _PURCHASE_RETURN_KEYS, "PurchaseReturnPosting", "purchase")
+		reason = wire["reason"]
+		if reason not in ("damaged", "expired", "wrong_item", "excess", "recall", "other"):
+			raise ValueError(f"PurchaseReturnPosting.reason is not a known reason: {reason!r}")
+		invoice = wire.get("invoiceExternalId")
+		if invoice is not None:
+			invoice = _bounded_str(invoice, "PurchaseReturnPosting.invoiceExternalId", 200)
+		warehouse = _parse_warehouse_ref(wire["warehouseRef"], "PurchaseReturnPosting.warehouseRef")
+		return cls(
+			return_ref=_non_empty_str(wire["returnRef"], "PurchaseReturnPosting.returnRef"),
+			store_id=_non_empty_str(wire["storeId"], "PurchaseReturnPosting.storeId"),
+			supplier=PurchaseSupplier.from_wire(wire["supplier"]),  # type: ignore[arg-type]
+			recorded_at=_non_empty_str(wire["recordedAt"], "PurchaseReturnPosting.recordedAt"),
+			reason=reason,  # type: ignore[arg-type]
+			receipt_external_id=_bounded_str(
+				wire["receiptExternalId"], "PurchaseReturnPosting.receiptExternalId", 200
+			),
+			invoice_external_id=invoice,
+			warehouse=warehouse["name"],  # type: ignore[index]
+			lines=_purchase_rows(wire["lines"], "PurchaseReturnPosting.lines", PurchaseReturnLine.from_wire),
+		)
+
+
 @dataclass(frozen=True)
 class CountRefusal:
 	"""012 ``CountRefusal`` — a typed refusal that rides an existing ack category."""
@@ -1031,34 +1477,40 @@ _BODY_OF_KIND = {
 	"inventory_count": "count",
 	"transfer_dispatch": "transfer",
 	"transfer_receive": "receipt",
+	"purchase_receipt": "purchaseReceipt",
+	"purchase_invoice": "purchaseInvoice",
+	"supplier_payment": "supplierPayment",
+	"purchase_return": "purchaseReturn",
+}
+_BODY_PARSERS = {
+	"count": lambda raw: CountPosting.from_wire(raw),
+	"transfer": lambda raw: TransferDispatchPosting.from_wire(raw),
+	"receipt": lambda raw: TransferReceivePosting.from_wire(raw),
+	"purchaseReceipt": lambda raw: PurchaseReceiptPosting.from_wire(raw),
+	"purchaseInvoice": lambda raw: PurchaseInvoicePosting.from_wire(raw),
+	"supplierPayment": lambda raw: SupplierPaymentPosting.from_wire(raw),
+	"purchaseReturn": lambda raw: PurchaseReturnPosting.from_wire(raw),
 }
 
 
-def _parse_bodies(
-	kind: str, raw: Mapping[str, object]
-) -> tuple[CountPosting | None, TransferDispatchPosting | None, TransferReceivePosting | None]:
-	"""The kind-specific shape rule (posting-feed 1.17.0-draft): exactly one body, chosen by ``kind``.
+def _parse_bodies(kind: str, raw: Mapping[str, object]) -> dict[str, object]:
+	"""The kind-specific shape rule (posting feed 1.19.0-draft): exactly one body, chosen by ``kind``.
 
-	A sale or reversal item carries ``sale`` and no other body. An ``inventory_count`` item carries ``count``,
-	a ``transfer_dispatch`` item ``transfer`` and a ``transfer_receive`` item ``receipt``, and none of
-	``sale``, ``reversalOf`` or another body. Any other mix is a malformed item (ValueError), isolated and
-	rejected per item like every unparseable line (re-P2b).
+	A sale or reversal item carries ``sale`` and no other body. Every other kind carries its own body (see
+	``_BODY_OF_KIND``) and none of ``sale``, ``reversalOf`` or another body. Any other mix is a malformed item
+	(ValueError), isolated and rejected per item like every unparseable line (re-P2b). Returns the parsed body by
+	its wire name (empty for a sale or reversal).
 	"""
+	bodies = tuple(_BODY_PARSERS)
 	own = _BODY_OF_KIND.get(kind)
 	if own is None:
-		if raw["sale"] is None or any(raw[k] is not None for k in ("count", "transfer", "receipt")):
-			raise ValueError(f"{kind} work item must carry sale and no count, transfer or receipt")
-		return None, None, None
-	foreign = [
-		k for k in ("sale", "reversalOf", "count", "transfer", "receipt") if k != own and raw[k] is not None
-	]
+		if raw["sale"] is None or any(raw[k] is not None for k in bodies):
+			raise ValueError(f"{kind} work item must carry sale and no other body")
+		return {}
+	foreign = [k for k in ("sale", "reversalOf", *bodies) if k != own and raw[k] is not None]
 	if raw[own] is None or foreign:
 		raise ValueError(f"{kind} work item must carry {own} and none of: sale, reversalOf, other bodies")
-	if kind == "inventory_count":
-		return CountPosting.from_wire(raw["count"]), None, None  # type: ignore[arg-type]
-	if kind == "transfer_dispatch":
-		return None, TransferDispatchPosting.from_wire(raw["transfer"]), None  # type: ignore[arg-type]
-	return None, None, TransferReceivePosting.from_wire(raw["receipt"])  # type: ignore[arg-type]
+	return {own: _BODY_PARSERS[own](raw[own])}
 
 
 @dataclass(frozen=True)
@@ -1081,6 +1533,11 @@ class PostingWorkItem:
 	# RT-1514: the body of a ``transfer_dispatch`` / ``transfer_receive`` item (``sale`` is then None).
 	transfer: TransferDispatchPosting | None = None
 	receipt: TransferReceivePosting | None = None
+	# RT-1692: the body of a purchase kind (``sale`` is then None).
+	purchase_receipt: PurchaseReceiptPosting | None = None
+	purchase_invoice: PurchaseInvoicePosting | None = None
+	supplier_payment: SupplierPaymentPosting | None = None
+	purchase_return: PurchaseReturnPosting | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> PostingWorkItem:
@@ -1089,7 +1546,7 @@ class PostingWorkItem:
 			raise ValueError(f"kind must be one of {sorted(WORK_ITEM_KINDS)}, got {kind!r}")
 		raw_reversal = wire.get("reversalOf")
 		raw_sale = wire.get("sale")
-		count, transfer, receipt = _parse_bodies(
+		parsed = _parse_bodies(
 			kind,
 			{
 				"sale": raw_sale,
@@ -1097,6 +1554,10 @@ class PostingWorkItem:
 				"count": wire.get("count"),
 				"transfer": wire.get("transfer"),
 				"receipt": wire.get("receipt"),
+				"purchaseReceipt": wire.get("purchaseReceipt"),
+				"purchaseInvoice": wire.get("purchaseInvoice"),
+				"supplierPayment": wire.get("supplierPayment"),
+				"purchaseReturn": wire.get("purchaseReturn"),
 			},
 		)
 		sale = None if raw_sale is None else Sale.from_wire(raw_sale)  # type: ignore[arg-type]
@@ -1113,10 +1574,14 @@ class PostingWorkItem:
 			sale=sale,
 			item_cursor=str(wire["itemCursor"]),
 			reversal_of=reversal_of,
-			count=count,
+			count=parsed.get("count"),  # type: ignore[arg-type]
 			resolution_version=_parse_resolution_version(wire.get("resolutionVersion", _ABSENT)),
-			transfer=transfer,
-			receipt=receipt,
+			transfer=parsed.get("transfer"),  # type: ignore[arg-type]
+			receipt=parsed.get("receipt"),  # type: ignore[arg-type]
+			purchase_receipt=parsed.get("purchaseReceipt"),  # type: ignore[arg-type]
+			purchase_invoice=parsed.get("purchaseInvoice"),  # type: ignore[arg-type]
+			supplier_payment=parsed.get("supplierPayment"),  # type: ignore[arg-type]
+			purchase_return=parsed.get("purchaseReturn"),  # type: ignore[arg-type]
 		)
 
 	@property

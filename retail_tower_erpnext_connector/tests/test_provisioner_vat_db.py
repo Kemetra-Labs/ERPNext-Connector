@@ -98,6 +98,10 @@ class TestProvisionerVat(unittest.TestCase):
 		self.assertTrue(o.sales_template_disabled, "the switch must start off")
 		root = frappe.db.get_value("Account", o.account, "root_type")
 		self.assertEqual(root, "Liability")
+		# Version 2 (RT-1692): the purchase side.
+		self.assertTrue(o.input_account_is_tax)
+		self.assertEqual(o.purchase_rows, vat.wanted_purchase_rows(o.input_account))
+		self.assertNotEqual(o.input_account, o.account)
 
 	def test_the_switch_turns_on_and_off_and_nothing_else_changes(self):
 		self._ensure(False)
@@ -160,6 +164,62 @@ class TestProvisionerVat(unittest.TestCase):
 		doc.set_missing_values()
 		doc.calculate_taxes_and_totals()
 		return doc
+
+	def _supplier(self):
+		name = "RT1692 VAT bench supplier"
+		if not frappe.db.exists("Supplier", name):
+			frappe.get_doc(
+				{
+					"doctype": "Supplier",
+					"supplier_name": name,
+					"supplier_group": frappe.db.get_value("Supplier Group", {"is_group": 0}),
+				}
+			).insert(ignore_permissions=True)
+		return name
+
+	def test_input_vat_is_added_on_top_of_the_net_cost(self):
+		"""RT-1692: ERPNext's engine with the purchase template adds 14% on the net supplier cost."""
+		self._ensure(False)
+		o = self.ops.observe_vat(self.company)
+		cases = [[(1, "100.00")], [(3, "10.49")], [(2, "9.99"), (1, "1234.57"), (7, "0.33")]]
+		for lines in cases:
+			with self.subTest(lines=lines):
+				doc = frappe.get_doc(
+					{
+						"doctype": "Purchase Invoice",
+						"company": self.company,
+						"supplier": self._supplier(),
+						"currency": frappe.db.get_value("Company", self.company, "default_currency"),
+						"disable_rounded_total": 1,
+						"ignore_pricing_rule": 1,
+						"taxes_and_charges": o.purchase_template,
+						"items": [
+							{"item_code": self._item(), "qty": qty, "rate": rate, "price_list_rate": rate}
+							for qty, rate in lines
+						],
+						"taxes": [
+							{
+								"category": "Total",
+								"add_deduct_tax": "Add",
+								"charge_type": r.charge_type,
+								"account_head": r.account_head,
+								"rate": r.rate,
+								"included_in_print_rate": 0,
+								"description": vat.ROW_DESCRIPTION,
+							}
+							for r in o.purchase_rows
+						],
+					}
+				)
+				doc.set_missing_values()
+				doc.calculate_taxes_and_totals()
+				net = sum(Decimal(rate) * qty for qty, rate in lines)
+				self.assertEqual(Decimal(str(doc.net_total)).quantize(Decimal("0.01")), net)
+				tax = Decimal(str(doc.total_taxes_and_charges)).quantize(Decimal("0.01"))
+				self.assertLessEqual(abs(tax - (net * 14 / 100).quantize(Decimal("0.01"))), Decimal("0.01"))
+				grand = Decimal(str(doc.grand_total)).quantize(Decimal("0.01"))
+				self.assertEqual(grand, net + tax)
+				print(f"RT-1692 bench purchase VAT: net={net} tax={tax} grand={grand}")
 
 	def test_included_vat_keeps_the_grand_total_equal_to_the_pos_total(self):
 		self._ensure(True)
