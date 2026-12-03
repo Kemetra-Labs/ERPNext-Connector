@@ -553,6 +553,8 @@ class FakeGateway:
 					"warehouse": f"{st['displayName']} - RT",
 					"customer": "Retail Walk-in",
 				}
+		elif op == "ensure_finance_reader":
+			s["finance_reader"] = True
 		elif op == "bind_credential":
 			if not secret:
 				raise RuntimeError("bind without secret")
@@ -639,6 +641,16 @@ class FakeGateway:
 			"stores": dict(s["stores"]),
 			"tender_methods": list(s.get("tenders", [])),
 			"posting_currency": s.get("posting_currency"),
+			# RT-1660: what the finance read identity lacks; a site with one Company reports it.
+			**(
+				{
+					"finance_reader_pending": []
+					if s.get("finance_reader")
+					else ["ensure_role:RT Finance Reader"]
+				}
+				if len(s["companies"]) == 1
+				else {}
+			),
 		}
 
 	def count_sites(self) -> int:

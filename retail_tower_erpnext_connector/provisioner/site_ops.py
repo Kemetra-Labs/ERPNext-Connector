@@ -24,6 +24,7 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
+from . import finance_reader as fr
 from .template import TemplateSpec, spec_for
 
 _SETTINGS = "Connector Settings"
@@ -46,6 +47,7 @@ def run(spec: dict) -> dict:
 		"apply_template": lambda a, s: apply_template(a),
 		"enable_scheduler": lambda a, s: enable_scheduler(),
 		"bootstrap_stores": lambda a, s: bootstrap_stores(a),
+		"ensure_finance_reader": lambda a, s: ensure_finance_reader(a),
 		"bind_credential": lambda a, s: bind_credential(a, s),
 		"stage_pending_credential": lambda a, s: stage_pending_credential(a, s),
 		"confirm_credential": lambda a, s: confirm_credential(a),
@@ -101,6 +103,10 @@ def inspect() -> dict:
 	if "erpnext" in apps:
 		out["companies"] = frappe.get_all("Company", pluck="name")
 		out["default_company"] = frappe.db.get_single_value("Global Defaults", "default_company")
+		if len(out["companies"]) == 1:  # RT-1660: what the finance read identity still lacks
+			out["finance_reader_pending"] = [
+				str(a) for a in fr.plan(observe_finance_reader(out["companies"][0]))
+			]
 	if "retail_tower_erpnext_connector" in apps:
 		from ..connector import schema
 
@@ -358,6 +364,228 @@ def bootstrap_stores(args: dict) -> dict:
 	settings.save()
 	_commit()
 	return {"ok": True}
+
+
+# --- RT-1660: the read-only finance report identity ------------------------------------------------
+
+
+def _automatic_roles() -> frozenset[str]:
+	from frappe import permissions
+
+	return frozenset(getattr(permissions, "AUTOMATIC_ROLES", ("Administrator", "Guest", "All", "Desk User")))
+
+
+def _custom_role_name(report: str) -> str | None:
+	import frappe
+
+	return frappe.db.get_value("Custom Role", {"report": report}, "name")
+
+
+def observe_finance_reader(company: str) -> fr.Observed:
+	"""Read what the site holds of the finance read identity (no writes)."""
+	import frappe
+
+	custom_perms, role_rights = {}, {}
+	for doctype in (*fr.READ_REPORT_DOCTYPES, *fr.READ_ONLY_DOCTYPES):
+		custom_perms[doctype] = bool(frappe.db.exists("Custom DocPerm", {"parent": doctype}))
+		row = frappe.db.get_value(
+			"Custom DocPerm",
+			{"parent": doctype, "role": fr.ROLE, "permlevel": 0},
+			list(fr.RIGHTS),
+			as_dict=True,
+		)
+		role_rights[doctype] = {r: int(row.get(r) or 0) for r in fr.RIGHTS} if row else None
+	report_roles = {}
+	for report in fr.REPORTS:
+		name = _custom_role_name(report)
+		report_roles[report] = (
+			frozenset(
+				frappe.get_all(
+					"Has Role", filters={"parent": name, "parenttype": "Custom Role"}, pluck="role"
+				)
+			)
+			if name
+			else None
+		)
+	user = frappe.db.get_value("User", fr.SERVICE_USER, ["name", "enabled"], as_dict=True)
+	roles = (
+		frozenset(
+			frappe.get_all(
+				"Has Role", filters={"parent": fr.SERVICE_USER, "parenttype": "User"}, pluck="role"
+			)
+		)
+		- _automatic_roles()
+		if user
+		else frozenset()
+	)
+	permissions = {
+		row["for_value"]: bool(row["apply_to_all_doctypes"])
+		for row in frappe.get_all(
+			"User Permission",
+			filters={"user": fr.SERVICE_USER, "allow": "Company"},
+			fields=["for_value", "apply_to_all_doctypes"],
+		)
+	}
+	return fr.Observed(
+		company=company,
+		role_exists=bool(frappe.db.exists("Role", fr.ROLE)),
+		role_desk_access=bool(frappe.db.get_value("Role", fr.ROLE, "desk_access")),
+		custom_perms=custom_perms,
+		role_rights=role_rights,
+		report_roles=report_roles,
+		user_exists=bool(user),
+		user_enabled=bool(user and user.get("enabled")),
+		user_roles=roles,
+		company_permissions=permissions,
+	)
+
+
+def ensure_finance_reader(args: dict) -> dict:
+	"""Bring the finance read identity to ``finance_reader.VERSION``: apply only what :func:`fr.plan`
+	finds missing, so a second run changes nothing. Touches no chart of accounts and no template."""
+	import frappe
+
+	company = _one_company(args)
+	actions = fr.plan(observe_finance_reader(company))
+	for action in actions:
+		_FINANCE_READER_APPLY[action.kind](action.target)
+	_commit()
+	frappe.clear_cache()  # Meta, report roles and user permissions are cached
+	return {"ok": True, "version": fr.VERSION, "company": company, "applied": [str(a) for a in actions]}
+
+
+def _ensure_role(role: str) -> None:
+	import frappe
+
+	if not frappe.db.exists("Role", role):
+		frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert(
+			ignore_permissions=True
+		)
+		return
+	doc = frappe.get_doc("Role", role)
+	doc.desk_access = 1
+	doc.save(ignore_permissions=True)
+
+
+def _copy_standard_perms(doctype: str) -> None:
+	from frappe.permissions import setup_custom_perms
+
+	setup_custom_perms(doctype)  # copies the standard rows; a no-op when the list already exists
+
+
+def _set_role_perm(doctype: str) -> None:
+	import frappe
+
+	rights = fr.wanted_rights(doctype)
+	name = frappe.db.get_value("Custom DocPerm", {"parent": doctype, "role": fr.ROLE, "permlevel": 0})
+	if name:
+		doc = frappe.get_doc("Custom DocPerm", name)
+		doc.update(rights)
+		doc.save(ignore_permissions=True)
+		return
+	frappe.get_doc(
+		{
+			"doctype": "Custom DocPerm",
+			"parent": doctype,
+			"parenttype": "DocType",
+			"parentfield": "permissions",
+			"role": fr.ROLE,
+			"permlevel": 0,
+			**rights,
+		}
+	).insert(ignore_permissions=True)
+
+
+def _add_report_role(report: str) -> None:
+	"""Add the role to the report's Custom Role. A new Custom Role starts from the report's stock
+	roles, because a Custom Role replaces them (``Report.is_permitted``); an existing one keeps the
+	roles an operator gave it."""
+	import frappe
+
+	name = _custom_role_name(report)
+	if name:
+		doc = frappe.get_doc("Custom Role", name)
+		if not any(r.role == fr.ROLE for r in doc.roles):
+			doc.append("roles", {"role": fr.ROLE})
+			doc.save(ignore_permissions=True)
+		return
+	stock = frappe.get_all("Has Role", filters={"parent": report, "parenttype": "Report"}, pluck="role")
+	doc = frappe.new_doc("Custom Role")
+	doc.report = report
+	doc.set("roles", [{"role": r} for r in sorted({*stock, fr.ROLE})])
+	doc.insert(ignore_permissions=True)
+
+
+def _create_user(email: str) -> None:
+	import frappe
+
+	frappe.get_doc(
+		{
+			"doctype": "User",
+			"email": email,
+			"first_name": fr.SERVICE_USER_FIRST_NAME,
+			"send_welcome_email": 0,
+			"user_type": "System User",
+			"roles": [{"role": fr.ROLE}],
+		}
+	).insert(ignore_permissions=True)
+
+
+def _set_user_roles(email: str) -> None:
+	"""Exactly the role (automatic roles kept as Frappe stores them), and enabled."""
+	import frappe
+
+	doc = frappe.get_doc("User", email)
+	automatic = _automatic_roles()
+	keep = [r.role for r in doc.roles if r.role in automatic]
+	doc.enabled = 1
+	doc.set("roles", [{"role": r} for r in [*keep, fr.ROLE]])
+	doc.save(ignore_permissions=True)
+
+
+def _remove_company_permission(company: str) -> None:
+	import frappe
+
+	for name in frappe.get_all(
+		"User Permission",
+		filters={"user": fr.SERVICE_USER, "allow": "Company", "for_value": company},
+		pluck="name",
+	):
+		frappe.delete_doc("User Permission", name, ignore_permissions=True, force=True)
+
+
+def _set_company_permission(company: str) -> None:
+	import frappe
+
+	name = frappe.db.get_value(
+		"User Permission", {"user": fr.SERVICE_USER, "allow": "Company", "for_value": company}
+	)
+	if name:
+		doc = frappe.get_doc("User Permission", name)
+		doc.apply_to_all_doctypes = 1
+		doc.save(ignore_permissions=True)
+		return
+	frappe.get_doc(
+		{
+			"doctype": "User Permission",
+			"user": fr.SERVICE_USER,
+			"allow": "Company",
+			"for_value": company,
+			"apply_to_all_doctypes": 1,
+		}
+	).insert(ignore_permissions=True)
+
+
+_FINANCE_READER_APPLY = {
+	"ensure_role": _ensure_role,
+	"copy_standard_perms": _copy_standard_perms,
+	"set_role_perm": _set_role_perm,
+	"add_report_role": _add_report_role,
+	"create_user": _create_user,
+	"set_user_roles": _set_user_roles,
+	"remove_company_permission": _remove_company_permission,
+	"set_company_permission": _set_company_permission,
+}
 
 
 def _site_naive(iso: str):

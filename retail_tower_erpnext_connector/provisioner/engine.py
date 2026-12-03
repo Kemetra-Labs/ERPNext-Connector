@@ -338,6 +338,10 @@ class ProvisioningEngine:
 					"cash_mode_of_payment": spec.cash_mode_of_payment,
 				},
 			)
+		# RT-1660 (W10 I-3): the read-only finance report identity. Versioned in finance_reader.py and
+		# independent of the company template; a site that already holds it gets no write.
+		if state.get("finance_reader_pending"):
+			self._gw.site_op(site, "ensure_finance_reader")
 
 	# --- step 4: the credential ------------------------------------------------------------------
 	def _credential_bound(self, request) -> None:
@@ -387,6 +391,7 @@ class ProvisioningEngine:
 			"cash tender": "cash" in state.get("tender_methods", []),
 			"posting currency": bool(state.get("posting_currency")),
 			"store maps": all(s.store_id in state["stores"] for s in request.stores),
+			"finance reader": state.get("finance_reader_pending") == [],
 		}
 		return [name for name, ok in checks.items() if not ok]
 
