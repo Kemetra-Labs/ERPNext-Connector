@@ -47,11 +47,13 @@ from decimal import Decimal, InvalidOperation
 from itertools import chain
 
 from .contracts import PostingWorkItem
+from .vat_policy import CHARGE_TYPE as _VAT_CHARGE_TYPE
+from .vat_policy import expected_tax_rows
 
 PREFIX = "representation:"
 
 # Expected fields a caller may exempt (they are then not compared). Commercial values never are.
-EXEMPTABLE = frozenset({"warehouse", "uom", "customer", "company"})
+EXEMPTABLE = frozenset({"warehouse", "uom", "customer", "company", "taxes"})
 
 # Line fields that must be present and equal to what was sent.
 _LINE_TEXT_FIELDS = ("item_code", "uom", "warehouse")
@@ -91,6 +93,10 @@ class ExpectedInvoice:
 	customer: str | None
 	company: str | None
 	lines: tuple[ExpectedLine, ...]
+	# RT-1688: ``(charge_type, account_head, rate, included)`` of each tax row sent; ``()`` = none sent
+	# (VAT switch off). ``None`` = exempt (replay): the document may then hold no tax row or exactly one
+	# included On Net Total VAT row, the only shapes the Connector ever sends.
+	taxes: tuple[tuple[str, str, str, bool], ...] | None = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,7 @@ class PersistedInvoice:
 	grand_total: object
 	tax_rows: int
 	lines: tuple[Mapping[str, object], ...]
+	taxes: tuple[tuple[str, str, str, bool], ...] = ()  # RT-1688: as ``ExpectedInvoice.taxes``
 
 
 def expected_from_payload(
@@ -126,6 +133,7 @@ def expected_from_payload(
 		customer=None if "customer" in exempt else str(payload["customer"]),
 		company=str(company) if company else None,
 		lines=tuple(_expected_line(item, exempt) for item in payload["items"]),
+		taxes=None if "taxes" in exempt else expected_tax_rows(payload),
 	)
 
 
@@ -152,6 +160,7 @@ def persisted_from_doc(doc) -> PersistedInvoice:
 		grand_total=doc.get("grand_total"),
 		tax_rows=len(doc.get("taxes") or ()),
 		lines=tuple(_row_values(row) for row in doc.get("items") or ()),
+		taxes=expected_tax_rows(doc),
 	)
 
 
@@ -176,15 +185,18 @@ def replay_exemptions(work_item: PostingWorkItem) -> frozenset[str]:
 	insert-time check for them. A credit note is still held to its ORIGINAL invoice's company, which
 	cannot change after submit.
 
+	RT-1688: the tax rows are exempt too (the VAT switch may have changed since the invoice was
+	posted); the document is still held to no tax row or the one included VAT row the Connector sends.
+
 	RT-419: a payer-bearing sale keeps its ``customer`` compared. The frozen resolution carries the payer's
 	``payerExternalRef``, which IS the Customer name, so the replay is held to exactly that debtor (a sale
 	posted on the store's Customer, or another payer, is a mismatch) without reading any current map.
 	"""
 	if work_item.kind == "reversal":
-		return frozenset({"warehouse", "uom", "customer"})
+		return frozenset({"warehouse", "uom", "customer", "taxes"})
 	if work_item.sale.responsibilities:
-		return frozenset({"warehouse", "uom", "company"})
-	return frozenset({"warehouse", "uom", "customer", "company"})
+		return frozenset({"warehouse", "uom", "company", "taxes"})
+	return frozenset({"warehouse", "uom", "customer", "company", "taxes"})
 
 
 def check_representation(
@@ -209,11 +221,34 @@ def _document_mismatch(expected: ExpectedInvoice, persisted: PersistedInvoice, f
 		want = getattr(expected, field)
 		if want is not None and _text(getattr(persisted, field)) != want:
 			return f"document {field} {getattr(persisted, field)!r} is not the sent {want!r}"
-	if persisted.tax_rows:
-		return f"document carries {persisted.tax_rows} tax row(s); Retail Tower sent none (tax deferred, D4)"
+	reason = _taxes_mismatch(expected.taxes, persisted)
+	if reason:
+		return reason
 	line_total = sum((_number(line.amount) for line in expected.lines), Decimal(0))
 	if _number(persisted.grand_total) != line_total:
 		return f"document grand_total {persisted.grand_total!r} is not the line total {line_total}"
+	return None
+
+
+def _taxes_mismatch(
+	expected: tuple[tuple[str, str, str, bool], ...] | None, persisted: PersistedInvoice
+) -> str | None:
+	"""RT-1688: the tax rows are exactly the ones sent (none while the VAT switch is off, D4)."""
+	held = persisted.taxes if persisted.taxes or not persisted.tax_rows else None
+	if expected is None:  # replay: no row, or the one included VAT row the Connector sends
+		if not persisted.tax_rows:
+			return None
+		if held is not None and len(held) == 1 and held[0][0] == _VAT_CHARGE_TYPE and held[0][3]:
+			return None
+		return f"document carries {persisted.tax_rows} tax row(s) that are not a Retail Tower VAT row"
+	if not expected:
+		if persisted.tax_rows:
+			return (
+				f"document carries {persisted.tax_rows} tax row(s); Retail Tower sent none (tax deferred, D4)"
+			)
+		return None
+	if held != expected:
+		return f"document tax rows {held!r} are not the sent {expected!r}"
 	return None
 
 

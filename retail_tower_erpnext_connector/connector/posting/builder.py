@@ -65,6 +65,7 @@ from .payer import payer_customer
 from .posting_time import UTC_CLOCK, PostingStamp, apply_stamp, stamp_for
 from .tender import build_payments
 from .uom import assert_money_conformance
+from .vat_policy import VatRow, apply_vat, informational_tax
 
 
 class SaleTaxNotPosted(Exception):
@@ -207,6 +208,7 @@ def build_sales_invoice(
 	mode_of_payment_for: Callable[[str], str] | None = None,
 	company: str | None = None,
 	payer_customer_for: Callable[[str], str] | None = None,
+	vat: VatRow | None = None,
 ) -> dict:
 	"""Build the ERPNext Sales-Invoice payload for one ``sale_post`` work-item.
 
@@ -229,7 +231,11 @@ def build_sales_invoice(
 	fails closed (:class:`errors.UnmappedPayer`), never posts on the store's Customer. A reversal or return
 	composes on this builder with the original sale's snapshot and never takes the payer path
 	(``reversal_policy`` refuses a reversal of a payer-bearing sale).
+	``vat`` (RT-1688) is the site's included VAT row when the tenant's VAT switch is on (``None`` = off):
+	the invoice then carries that one row and every ``taxAmount`` is informational (``vat_policy``).
 	"""
+	if vat is not None:
+		work_item = informational_tax(work_item)
 	sale = work_item.sale
 	_assert_no_tax(sale.lines)  # RT-1312 F5: never drop a tax amount silently
 	warehouse = warehouse_for(sale.store_id)
@@ -314,5 +320,8 @@ def build_sales_invoice(
 	assert_money_conformance(doc)
 	# businessDate drives the fiscal period — never the connector's post-time (T033). RT-49:
 	# set_posting_time=1, or ERPNext overwrites posting_date/posting_time with "now".
+	# RT-1688: the included VAT row (switch on); ERPNext backs the net out of the inclusive rates, so
+	# rates, amounts, tenders and the grand total stay what Retail Tower sent.
+	apply_vat(doc, vat)
 	stamp = posting_stamp or stamp_for(sale.occurred_at, sale.business_date, UTC_CLOCK)
 	return apply_stamp(doc, stamp)

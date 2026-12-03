@@ -105,9 +105,14 @@ from .uom import (
 	UnresolvedWarehouse,
 	UomMap,
 )
+from .vat_policy import UnsupportedTaxRows, VatRow, vat_from_invoice_rows, vat_from_template_rows
 from .warehouse_policy import FrozenWarehouseRejected, assert_postable_warehouse
 
 _SALES_INVOICE = "Sales Invoice"
+# RT-1688: the per-tenant VAT switch is this template's ``disabled`` flag (provisioner/vat.py).
+_VAT_TEMPLATE_DOCTYPE = "Sales Taxes and Charges Template"
+_VAT_TEMPLATE_TITLE = "RT VAT 14% included"
+_TAX_ROW_FIELDS = ["charge_type", "account_head", "rate", "included_in_print_rate"]
 _SIGNAL_RECOVERED = "posting.recovered"
 
 
@@ -598,6 +603,7 @@ _REVERSAL_BUILD_VALIDATION_ERRORS = (
 	TenderMismatch,
 	LineDiscountNotPostable,  # RT-857: a void / refund composes on the sale builder
 	SaleTaxNotPosted,  # RT-1312 F5: ... and so inherits its tax guard
+	UnsupportedTaxRows,  # RT-1688: the original carries tax rows the credit note cannot copy exactly
 	MissingRefundTenders,
 	ReturnTaxNotPosted,
 	PromotionAmountNotPostable,  # OD-11 (RT-1340): a clawback or give-back above its bound or off the minor unit
@@ -798,6 +804,7 @@ def _build_sale_or_reject(
 			posting_stamp=stamp,
 			mode_of_payment_for=tenders.resolve,
 			payer_customer_for=_NotCompared.payer,  # existence is read in the submit stage
+			vat=_site_vat(),  # RT-1688: the tenant's VAT switch, read at build time
 		)
 		return stamp, doc_payload
 
@@ -859,9 +866,10 @@ def _build_or_reject(
 		return build()
 	except _transient_exceptions() as exc:
 		return _ack_transient(client, work_item, correlation_id, exc)
-	except GiveBackItemNotConfigured as exc:
+	except (GiveBackItemNotConfigured, VatTemplateInvalid) as exc:
 		# RT-1340 owner decision: a missing or wrong give-back Item is re-offered, not rejected (the
-		# Compatibility Profile warns; Backend-Core's retry budget bounds the wait).
+		# Compatibility Profile warns; Backend-Core's retry budget bounds the wait). RT-1688: so is a sale
+		# of a VAT-registered tenant whose VAT template is broken: never posted without its VAT.
 		return _ack_transient(client, work_item, correlation_id, exc)
 	except UnmappedUnit as exc:
 		return _reject(client, work_item, correlation_id, FailureKind.UNMAPPED_UNIT, _exception_message(exc))
@@ -1204,7 +1212,13 @@ def _build_reversal_or_reject(
 		# RT-16 / RT-63: the reversal's own recordedAt + businessDate (RT-49 fallback when absent).
 		stamp = stamp_for(*reversal_stamp_source(work_item), _posting_clock())
 		doc_payload = _build_reversal(
-			work_item, stamp, uom_map=uom_map, warehouses=warehouses, customers=customers, tenders=tenders
+			work_item,
+			stamp,
+			uom_map=uom_map,
+			warehouses=warehouses,
+			customers=customers,
+			tenders=tenders,
+			vat=_original_vat(work_item),  # RT-1688: the credit note copies its original's tax treatment
 		)
 		return stamp, doc_payload
 
@@ -1627,6 +1641,7 @@ def _build_reversal(
 	customers: StoreCustomerMap,
 	tenders: TenderModeMap,
 	give_back_item=None,
+	vat: VatRow | None = None,
 ) -> dict:
 	"""The pure reversing payload: a partial return (RT-16) or a void/refund credit note.
 
@@ -1643,14 +1658,67 @@ def _build_reversal(
 			mode_of_payment_for=tenders.resolve,
 			give_back_item=give_back_item or _give_back_item,
 		)
-		return build_return_invoice(work_item, resolvers, posting_stamp=stamp)
+		return build_return_invoice(work_item, resolvers, posting_stamp=stamp, vat=vat)
 	return build_reversing_invoice(
 		work_item,
 		uom_for=uom_map.resolve,
 		warehouse_for=_warehouse_for(work_item, warehouses),
 		customer_for=customers.for_store,
 		posting_stamp=stamp,
+		vat=vat,
 	)
+
+
+class VatTemplateInvalid(Exception):
+	"""RT-1688: the tenant's VAT template is enabled (VAT-registered) but does not hold exactly one
+	included On Net Total row. The sale is re-offered (``failed_transient``), never posted without VAT."""
+
+
+def _site_vat() -> VatRow | None:
+	"""⏳ BENCH-VALIDATION. RT-1688: the included VAT row while the site's ``RT VAT 14% included``
+	template is enabled for the default company; ``None`` (switch off, or no company: that is refused
+	later by :func:`_sale_company`)."""
+	company = _site_company()
+	if not company:
+		return None
+	enabled = frappe.get_all(
+		_VAT_TEMPLATE_DOCTYPE,
+		filters={"company": company, "title": _VAT_TEMPLATE_TITLE, "disabled": 0},
+		pluck="name",
+	)
+	if not enabled:
+		return None
+	name = enabled[0]
+	rows = frappe.get_all(
+		"Sales Taxes and Charges",
+		filters={"parent": name, "parenttype": _VAT_TEMPLATE_DOCTYPE},
+		fields=_TAX_ROW_FIELDS,
+		order_by="idx asc",
+	)
+	vat = vat_from_template_rows(name, rows)
+	if vat is None:
+		raise VatTemplateInvalid(
+			f"VAT template {name!r} is enabled but does not hold exactly one included On Net Total row"
+		)
+	return vat
+
+
+def _original_vat(work_item: PostingWorkItem) -> VatRow | None:
+	"""⏳ BENCH-VALIDATION. RT-1688: the ORIGINAL invoice's VAT treatment (``None`` when it has no tax
+	row, or is not posted yet: the reversal leg then acks ``failed_transient`` before any insert)."""
+	original = _resolve_original_invoice(work_item)
+	if not original:
+		return None
+	rows = frappe.get_all(
+		"Sales Taxes and Charges",
+		filters={"parent": original, "parenttype": _SALES_INVOICE},
+		fields=_TAX_ROW_FIELDS,
+		order_by="idx asc",
+	)
+	if not rows:
+		return None
+	template = frappe.db.get_value(_SALES_INVOICE, original, "taxes_and_charges")
+	return vat_from_invoice_rows(template, rows)
 
 
 def _give_back_item() -> GiveBackItem:

@@ -1,0 +1,315 @@
+# Copyright (c) 2026, Retail Tower OS and contributors
+# For license information, please see license.txt
+
+"""RT-1688 (W10 I-9a, part 2) — VAT-inclusive sales and returns posted by the REAL glue on ERPNext v16.
+
+``site_ops.ensure_vat`` turns the tenant's VAT switch on, then the Connector's own work items go through
+``frappe_glue.post_work_item`` exactly as the poller sends them (builder, insert + submit, the RT-378
+read-back, the Posting Log). It proves:
+
+* a VAT sale (odd amounts, a visible discount, cash) is posted at exactly the POS total, fully paid,
+  with ERPNext's net + VAT = that total and the VAT credited to *Output VAT 14%* in a balanced GL;
+* a partial return of that sale carries the VAT row: the credit note equals the refund and reverses
+  its share of the VAT;
+* a sale posted while the switch was off is returned WITHOUT tax after the switch is turned on (a
+  credit note copies its original's treatment).
+
+Isolation: everything runs in the test transaction with ``frappe.db.commit`` patched to a no-op and
+is rolled back in cleanup. Runs only on a bench (``bench run-tests``); otherwise it skips.
+"""
+
+import unittest
+from decimal import Decimal
+from unittest import mock
+
+try:
+	import frappe
+except ImportError:  # the frappe-free unit-test environment
+	frappe = None
+
+STORE = "7b1e2a3b-4c5d-4e6f-8a9b-0c1d2e3f1688"
+CUSTOMER = "RT1688 Bench Customer"
+ITEMS = ("RT1688-A", "RT1688-B")
+LINE = {code: f"0d16880{i}-0000-7000-8000-00000000" for i, code in enumerate(ITEMS, start=1)}  # + 4 hex
+CENT = Decimal("0.01")
+
+
+def _connected_site() -> bool:
+	return frappe is not None and bool(getattr(getattr(frappe, "local", None), "site", None))
+
+
+def _d(value) -> Decimal:
+	return Decimal(str(value)).quantize(CENT)
+
+
+def _posting_company() -> str:
+	"""The company the Connector posts on: Global Defaults ``default_company`` (the glue's choice), else the
+	site's only Company. Earlier bench tests may leave ERPNext's own test Companies behind, so "exactly one
+	Company" is not a safe precondition; the companies are printed when it falls back, for the CI log."""
+	companies = frappe.get_all("Company", pluck="name")
+	default = frappe.db.get_single_value("Global Defaults", "default_company")
+	if default:
+		if len(companies) != 1:
+			print(f"RT-1688 bench: posting on the default company {default!r} of {sorted(companies)}")
+		return default
+	if len(companies) != 1:
+		raise AssertionError(f"no default company and {len(companies)} companies: {sorted(companies)}")
+	return companies[0]
+
+
+class _Client:
+	def __init__(self):
+		self.acks = []
+
+	def ack_outcome(self, ref, request, idempotency_key):
+		self.acks.append(request.to_wire())
+
+
+class TestVatPostingOnBench(unittest.TestCase):
+	def setUp(self):
+		if not _connected_site():
+			self.skipTest("needs a bench site with the app installed (bench run-tests)")
+		from retail_tower_erpnext_connector.provisioner import site_ops
+		from retail_tower_erpnext_connector.tests.test_provisioner_site_ops_db import WIZARD_ARGS
+
+		self.ops = site_ops
+		if not site_ops.inspect()["setup_complete"]:
+			site_ops.setup_wizard(WIZARD_ARGS)  # not undoable: only on a site that is not set up yet
+		self.company = _posting_company()
+		self.addCleanup(frappe.db.rollback)
+		patcher = mock.patch.object(frappe.db, "commit", lambda *args, **kwargs: None)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+		self.warehouse = self._prepare_site()
+
+	def _switch(self, registered):
+		self.ops.ensure_vat({"company": self.company, "registered": registered})
+		frappe.clear_cache()
+
+	# ------------------------------------------------------------------ site fixtures (rolled back)
+
+	def _prepare_site(self) -> str:
+		company = self.company
+		warehouse = frappe.get_all(
+			"Warehouse",
+			filters={"company": company, "is_group": 0},
+			pluck="name",
+			order_by="name asc",
+			limit=1,
+		)[0]
+		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name", order_by="name asc")
+		for code in ITEMS:
+			if not frappe.db.exists("Item", code):
+				frappe.get_doc(
+					{
+						"doctype": "Item",
+						"item_code": code,
+						"item_name": code,
+						"item_group": group,
+						"stock_uom": "Nos",
+						"is_stock_item": 1,
+						"is_sales_item": 1,
+						"valuation_rate": 5,
+					}
+				).insert(ignore_permissions=True, set_name=code)
+		if not frappe.db.exists("Customer", CUSTOMER):
+			frappe.get_doc(
+				{
+					"doctype": "Customer",
+					"customer_name": CUSTOMER,
+					"customer_group": frappe.db.get_value("Customer Group", {"is_group": 0}),
+					"territory": frappe.db.get_value("Territory", {"is_group": 0}),
+				}
+			).insert(ignore_permissions=True)
+		mop = frappe.get_doc("Mode of Payment", "Cash")
+		if not any(row.company == company for row in mop.accounts):
+			cash = frappe.db.get_value("Company", company, "default_cash_account") or frappe.db.get_value(
+				"Account", {"company": company, "account_type": "Cash", "is_group": 0}
+			)
+			mop.append("accounts", {"company": company, "default_account": cash})
+			mop.save(ignore_permissions=True)
+		receipt = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Material Receipt",
+				"company": company,
+				"set_posting_time": 1,
+				"posting_date": "2026-01-02",
+				"posting_time": "08:00:00",
+				"items": [
+					{
+						"item_code": code,
+						"qty": 50,
+						"t_warehouse": warehouse,
+						"basic_rate": 5,
+						"uom": "Nos",
+						"conversion_factor": 1,
+					}
+					for code in ITEMS
+				],
+			}
+		)
+		receipt.insert(ignore_permissions=True)
+		receipt.submit()
+		return warehouse
+
+	# ------------------------------------------------------------------ work items
+
+	def _sale(self, external_id):
+		def line(code, unit, qty, amount):
+			return {
+				"lineRef": f"{LINE[code]}{external_id[-4:]}",
+				"lineName": code,
+				"unitPrice": unit,
+				"currencyCode": "EGP",
+				"quantity": qty,
+				"lineAmount": amount,
+				"taxAmount": None,
+				"unit": "each",
+				"erpnextItemRef": {"doctype": "Item", "name": code},
+			}
+
+		# 3 x 10.49 = 31.47, plus 2 x 9.99 with 1.00 off (18.98) = 50.45
+		return {
+			"saleRef": f"22222222-2222-4222-8222-22222222{external_id[-4:]}",
+			"storeId": STORE,
+			"currencyCode": "EGP",
+			"posTotal": "50.45",
+			"occurredAt": "2026-06-01T10:00:00Z",
+			"businessDate": "2026-06-01",
+			"sourceSystem": "pos-pulse",
+			"externalId": external_id,
+			"lines": [line("RT1688-A", "10.49", "3", "31.47"), line("RT1688-B", "9.99", "2", "18.98")],
+			"tenders": [{"method": "cash", "amount": "50.45"}],
+		}
+
+	def _work_item(self, ref, kind, external_id, **extra):
+		from retail_tower_erpnext_connector.connector.posting import contracts as c
+
+		return c.PostingWorkItem.from_wire(
+			{
+				"workItemRef": ref,
+				"kind": kind,
+				"sourceSystem": "pos-pulse",
+				"externalId": external_id,
+				"payloadHash": "c" * 64,
+				"businessDate": "2026-06-01",
+				"itemCursor": f"c-{ref[-4:]}",
+				"sale": self._sale(external_id),
+				**extra,
+			}
+		)
+
+	def _return(self, ref, external_id, line_code, qty, amount):
+		sale_line = next(line for line in self._sale(external_id)["lines"] if line["lineName"] == line_code)
+		reversal = {
+			"sourceSystem": "pos-pulse",
+			"externalId": external_id,
+			"reversalKind": "return",
+			"recordedAt": "2026-06-05T09:10:00Z",
+			"businessDate": "2026-06-05",
+			"returnLines": [{"lineRef": sale_line["lineRef"], "quantity": qty, "lineAmount": amount}],
+			"refundTenders": [{"method": "cash", "amount": amount}],
+		}
+		return self._work_item(ref, "reversal", external_id, reversalOf=reversal)
+
+	def _post(self, work_item):
+		from retail_tower_erpnext_connector.connector.posting import frappe_glue
+		from retail_tower_erpnext_connector.connector.posting.frappe_store import FrappePostingLogStore
+		from retail_tower_erpnext_connector.connector.posting.tender import TenderModeMap
+		from retail_tower_erpnext_connector.connector.posting.uom import (
+			PreResolvedWarehouse,
+			StoreCustomerMap,
+			UomMap,
+		)
+
+		client = _Client()
+		outcome = frappe_glue.post_work_item(
+			work_item,
+			client=client,
+			store=FrappePostingLogStore(),
+			uom_map=UomMap({"each": "Nos"}),
+			warehouses=PreResolvedWarehouse({STORE: {"doctype": "Warehouse", "name": self.warehouse}}),
+			customers=StoreCustomerMap({STORE: CUSTOMER}),
+			tenders=TenderModeMap({"cash": "Cash"}),
+			correlation_id="rt1688-bench",
+		)
+		self.assertEqual(outcome, "posted", client.acks)
+		return frappe.get_doc("Sales Invoice", client.acks[-1]["documentRef"]["name"])
+
+	# ------------------------------------------------------------------ checks
+
+	def _vat_account(self):
+		return self.ops.observe_vat(self.company).account
+
+	def _assert_books(self, doc, total):
+		self.assertEqual(doc.docstatus, 1)
+		self.assertEqual(_d(doc.grand_total), Decimal(total))
+		self.assertEqual(_d(doc.outstanding_amount), Decimal(0))
+		gl = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_no": doc.name, "is_cancelled": 0},
+			fields=["account", "debit", "credit"],
+		)
+		self.assertEqual(sum(_d(e.debit) for e in gl), sum(_d(e.credit) for e in gl))
+		return gl
+
+	def _vat_in_gl(self, gl):
+		account = self._vat_account()
+		return sum((_d(e.credit) - _d(e.debit) for e in gl if e.account == account), Decimal(0))
+
+	def _assert_split(self, doc, gl, total):
+		"""Net + VAT is the POS total, give or take ERPNext's per-line rounding of the included tax: that
+		cent (at most) goes to the Company's Round Off account, and the VAT row is what the VAT account got."""
+		net, tax = _d(doc.net_total), _d(doc.total_taxes_and_charges)
+		round_off = frappe.db.get_value("Company", self.company, "round_off_account")
+		rounded = sum((_d(e.credit) - _d(e.debit) for e in gl if e.account == round_off), Decimal(0))
+		print(
+			f"RT-1688 bench {doc.name}: grand={doc.grand_total} net={doc.net_total} "
+			f"tax={doc.total_taxes_and_charges} rounding_adjustment={doc.rounding_adjustment} "
+			f"row={[(t.tax_amount, t.tax_amount_after_discount_amount, t.total) for t in doc.taxes]} "
+			f"lines={[(i.amount, i.net_amount) for i in doc.items]} "
+			f"gl={sorted((e.account, e.debit, e.credit) for e in gl)}"
+		)
+		self.assertLessEqual(abs(net + tax - Decimal(total)), CENT)
+		self.assertEqual(Decimal(total) - net - tax, rounded)
+		self.assertEqual(self._vat_in_gl(gl), tax)
+
+	# ------------------------------------------------------------------ the proof
+
+	def test_a_vat_sale_and_its_return_post_at_the_pos_total_with_the_vat_split_out(self):
+		self._switch(True)
+		sale = self._post(
+			self._work_item("16880000-0000-4000-8000-000000000001", "sale_post", "POS-1688-0001")
+		)
+		gl = self._assert_books(sale, "50.45")
+		self.assertEqual(len(sale.taxes), 1)
+		tax = _d(sale.total_taxes_and_charges)
+		self._assert_split(sale, gl, "50.45")
+		self.assertLessEqual(abs(tax - (Decimal("50.45") * 14 / 114).quantize(CENT)), CENT)
+		# the line rates and amounts stay the VAT-inclusive prices Retail Tower sent
+		self.assertEqual([_d(r.amount) for r in sale.items], [Decimal("31.47"), Decimal("18.98")])
+
+		ret = self._post(
+			self._return("16880000-0000-4000-8000-000000000002", "POS-1688-0001", "RT1688-A", "1", "10.49")
+		)
+		self.assertEqual(ret.is_return, 1)
+		gl = self._assert_books(ret, "-10.49")
+		self.assertEqual(len(ret.taxes), 1)
+		ret_tax = _d(ret.total_taxes_and_charges)
+		self._assert_split(ret, gl, "-10.49")
+		self.assertLess(ret_tax, 0)
+
+	def test_a_sale_posted_with_the_switch_off_is_returned_without_tax(self):
+		self._switch(False)
+		sale = self._post(
+			self._work_item("16880000-0000-4000-8000-000000000003", "sale_post", "POS-1688-0003")
+		)
+		self._assert_books(sale, "50.45")
+		self.assertEqual(len(sale.taxes), 0)
+		self._switch(True)
+		ret = self._post(
+			self._return("16880000-0000-4000-8000-000000000004", "POS-1688-0003", "RT1688-B", "1", "9.49")
+		)
+		self._assert_books(ret, "-9.49")
+		self.assertEqual(len(ret.taxes), 0)

@@ -79,6 +79,7 @@ from .contracts import (
 from .idempotency import provenance_id
 from .posting_time import UTC_CLOCK, PostingStamp, apply_stamp, stamp_for
 from .reversal_builder import _negate, reversal_stamp_source
+from .vat_policy import VatRow, informational_tax
 
 
 class MissingRefundTenders(Exception):
@@ -147,12 +148,16 @@ def build_return_invoice(
 	*,
 	posting_stamp: PostingStamp | None = None,
 	company: str | None = None,
+	vat: VatRow | None = None,
 ) -> dict:
 	"""Build the return Sales-Invoice payload for one ``reversalKind: return`` work item.
 
 	``posting_stamp`` is the glue's site-clock stamp; without one the return's own ``recordedAt`` /
-	``businessDate`` are used in UTC.
+	``businessDate`` are used in UTC. ``vat`` (RT-1688) is the ORIGINAL invoice's included VAT row, or
+	``None`` when it carries none: the credit note copies its original's tax treatment.
 	"""
+	if vat is not None:
+		work_item = informational_tax(work_item)
 	ref = _return_ref(work_item)
 	give_back = _give_back_item(ref, resolvers)
 	returned_sale = dataclasses.replace(
@@ -169,6 +174,7 @@ def build_return_invoice(
 		customer_for=resolvers.customer_for,
 		mode_of_payment_for=resolvers.mode_of_payment_for,
 		company=company,  # the glue replaces it with the original invoice's company (RT-378)
+		vat=vat,
 	)
 
 	doc["is_return"] = 1

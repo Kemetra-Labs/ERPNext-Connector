@@ -25,6 +25,7 @@ import secrets
 from typing import Any
 
 from . import finance_reader as fr
+from . import vat
 from .template import TemplateSpec, spec_for
 
 _SETTINGS = "Connector Settings"
@@ -48,6 +49,7 @@ def run(spec: dict) -> dict:
 		"enable_scheduler": lambda a, s: enable_scheduler(),
 		"bootstrap_stores": lambda a, s: bootstrap_stores(a),
 		"ensure_finance_reader": lambda a, s: ensure_finance_reader(a),
+		"ensure_vat": lambda a, s: ensure_vat(a),
 		"bind_credential": lambda a, s: bind_credential(a, s),
 		"stage_pending_credential": lambda a, s: stage_pending_credential(a, s),
 		"confirm_credential": lambda a, s: confirm_credential(a),
@@ -107,6 +109,7 @@ def inspect() -> dict:
 			out["finance_reader_pending"] = [
 				str(a) for a in fr.plan(observe_finance_reader(out["companies"][0]))
 			]
+			out["vat"] = _vat_state(out["companies"][0])  # RT-1688: structure pending + the switch
 	if "retail_tower_erpnext_connector" in apps:
 		from ..connector import schema
 
@@ -702,3 +705,226 @@ def queue_depth() -> dict:
 
 	with frappe.init_site():
 		return {"depth": max((int(q.count) for q in get_queues()), default=0)}
+
+
+# --- RT-1688 (W10 I-9a): VAT 14% ------------------------------------------------------------------
+
+_SALES_TEMPLATE = "Sales Taxes and Charges Template"
+_EXEMPT_TEMPLATE = "Item Tax Template"
+
+
+def observe_vat(company: str) -> vat.Observed:
+	"""Read what the site holds of the VAT step (no writes)."""
+	import frappe
+
+	parent = frappe.db.get_value(
+		"Account", {"company": company, "account_name": vat.PARENT_ACCOUNT_NAME, "is_group": 1}, "name"
+	)
+	account = frappe.db.get_value(
+		"Account",
+		{"company": company, "account_name": vat.ACCOUNT_NAME},
+		["name", "parent_account", "account_type", "tax_rate", "is_group", "disabled"],
+		as_dict=True,
+	)
+	sales = frappe.db.get_value(
+		_SALES_TEMPLATE,
+		{"company": company, "title": vat.SALES_TEMPLATE_TITLE},
+		["name", "disabled"],
+		as_dict=True,
+	)
+	sales_rows = ()
+	if sales:
+		sales_rows = tuple(
+			vat.TaxRow(
+				r.charge_type,
+				r.account_head,
+				vat.normalise_rate(r.rate),
+				bool(r.included_in_print_rate),
+			)
+			for r in frappe.get_all(
+				"Sales Taxes and Charges",
+				filters={"parent": sales.name, "parenttype": _SALES_TEMPLATE},
+				fields=["charge_type", "account_head", "rate", "included_in_print_rate"],
+				order_by="idx asc",
+			)
+		)
+	exempt = frappe.db.get_value(
+		_EXEMPT_TEMPLATE, {"company": company, "title": vat.EXEMPT_TEMPLATE_TITLE}, "name"
+	)
+	exempt_rows = ()
+	if exempt:
+		exempt_rows = tuple(
+			(r.tax_type, vat.normalise_rate(r.tax_rate))
+			for r in frappe.get_all(
+				"Item Tax Template Detail",
+				filters={"parent": exempt, "parenttype": _EXEMPT_TEMPLATE},
+				fields=["tax_type", "tax_rate"],
+				order_by="idx asc",
+			)
+		)
+	return vat.Observed(
+		company=company,
+		parent_account=parent,
+		account=account.name if account else None,
+		account_parent=account.parent_account if account else None,
+		account_is_tax=bool(
+			account
+			and account.account_type == "Tax"
+			and vat.normalise_rate(account.tax_rate) == vat.RATE
+			and not account.is_group
+			and not account.disabled
+		),
+		sales_template=sales.name if sales else None,
+		sales_rows=sales_rows,
+		sales_template_disabled=bool(sales.disabled) if sales else True,
+		exempt_template=exempt,
+		exempt_rows=exempt_rows,
+	)
+
+
+def _vat_state(company: str) -> dict:
+	o = observe_vat(company)
+	try:
+		pending = [str(a) for a in vat.plan(o)]
+	except vat.VatPlanError as exc:
+		pending = [f"blocked:{exc}"]
+	return {
+		"version": vat.VERSION,
+		"pending": pending,
+		"registered": o.sales_template is not None and not o.sales_template_disabled,
+	}
+
+
+def ensure_vat(args: dict) -> dict:
+	"""Bring the VAT step to ``vat.VERSION`` and set the switch to ``args["registered"]``: apply only
+	what :func:`vat.plan` finds missing, so a second run with the same value changes nothing."""
+
+	try:
+		registered = vat.registered_arg(args)
+	except ValueError as exc:
+		raise OpError("permanently_rejected", str(exc)) from exc
+	company = _one_company(args)
+	try:
+		actions = vat.plan(observe_vat(company), registered)
+	except vat.VatPlanError as exc:
+		raise OpError("conflict", str(exc)) from exc
+	for action in actions:
+		# Re-read before each action: a create earlier in the list names the account the rows use.
+		_VAT_APPLY[action.kind](company, observe_vat(company))
+	_commit()
+	return {
+		"ok": True,
+		"version": vat.VERSION,
+		"company": company,
+		"registered": registered,
+		"applied": [str(a) for a in actions],
+	}
+
+
+def _vat_create_account(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	frappe.get_doc(
+		{
+			"doctype": "Account",
+			"account_name": vat.ACCOUNT_NAME,
+			"parent_account": o.parent_account,
+			"company": company,
+			"account_type": "Tax",
+			"tax_rate": vat.RATE,
+			"is_group": 0,
+		}
+	).insert(ignore_permissions=True)
+
+
+def _vat_set_account(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	doc = frappe.get_doc("Account", o.account)
+	if doc.is_group:
+		raise OpError("conflict", f"{o.account} is a group account; it cannot hold VAT postings")
+	doc.account_type = "Tax"
+	doc.tax_rate = vat.RATE
+	doc.disabled = 0
+	doc.save(ignore_permissions=True)
+
+
+def _vat_sales_rows(o: vat.Observed) -> list[dict]:
+	return [
+		{
+			"charge_type": row.charge_type,
+			"account_head": row.account_head,
+			"rate": row.rate,
+			"included_in_print_rate": int(row.included_in_print_rate),
+			"description": vat.ROW_DESCRIPTION,
+		}
+		for row in vat.wanted_sales_rows(o.account)
+	]
+
+
+def _vat_create_sales_template(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	frappe.get_doc(
+		{
+			"doctype": _SALES_TEMPLATE,
+			"title": vat.SALES_TEMPLATE_TITLE,
+			"company": company,
+			"disabled": 1,  # the switch starts off; only an explicit registered: true turns it on
+			"taxes": _vat_sales_rows(o),
+		}
+	).insert(ignore_permissions=True)
+
+
+def _vat_set_sales_rows(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	doc = frappe.get_doc(_SALES_TEMPLATE, o.sales_template)
+	doc.set("taxes", _vat_sales_rows(o))
+	doc.save(ignore_permissions=True)
+
+
+def _vat_exempt_rows(o: vat.Observed) -> list[dict]:
+	return [{"tax_type": t, "tax_rate": r} for t, r in vat.wanted_exempt_rows(o.account)]
+
+
+def _vat_create_exempt_template(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	frappe.get_doc(
+		{
+			"doctype": _EXEMPT_TEMPLATE,
+			"title": vat.EXEMPT_TEMPLATE_TITLE,
+			"company": company,
+			"taxes": _vat_exempt_rows(o),
+		}
+	).insert(ignore_permissions=True)
+
+
+def _vat_set_exempt_rows(company: str, o: vat.Observed) -> None:
+	import frappe
+
+	doc = frappe.get_doc(_EXEMPT_TEMPLATE, o.exempt_template)
+	doc.set("taxes", _vat_exempt_rows(o))
+	doc.save(ignore_permissions=True)
+
+
+def _vat_switch(on: bool):
+	def apply(company: str, o: vat.Observed) -> None:
+		import frappe
+
+		frappe.db.set_value(_SALES_TEMPLATE, o.sales_template, "disabled", 0 if on else 1)
+
+	return apply
+
+
+_VAT_APPLY = {
+	"create_account": _vat_create_account,
+	"set_account": _vat_set_account,
+	"create_sales_template": _vat_create_sales_template,
+	"set_sales_rows": _vat_set_sales_rows,
+	"create_exempt_template": _vat_create_exempt_template,
+	"set_exempt_rows": _vat_set_exempt_rows,
+	"enable_sales_template": _vat_switch(True),
+	"disable_sales_template": _vat_switch(False),
+}

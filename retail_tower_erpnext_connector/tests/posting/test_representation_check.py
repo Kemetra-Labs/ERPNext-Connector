@@ -297,12 +297,14 @@ class TestReplayExemptions:
 	@pytest.mark.parametrize("kind", ["void", "refund", "return"])
 	def test_a_credit_note_replay_exempts_warehouse_uom_and_customer(self, kind):
 		# Its company is the ORIGINAL invoice's, which cannot change after submit: still compared.
-		assert replay_exemptions(_work_item(kind)) == frozenset({"warehouse", "uom", "customer"})
+		assert replay_exemptions(_work_item(kind)) == frozenset({"warehouse", "uom", "customer", "taxes"})
 
 	def test_a_sale_replay_also_exempts_the_company(self):
 		# Codex PR #66: the expected company is today's site default, not a frozen value, so a changed
 		# default must not read as document drift. The insert-time check verified it.
-		assert replay_exemptions(_work_item()) == frozenset({"warehouse", "uom", "customer", "company"})
+		assert replay_exemptions(_work_item()) == frozenset(
+			{"warehouse", "uom", "customer", "company", "taxes"}
+		)
 
 	def test_an_exempt_company_needs_none_in_the_payload(self):
 		payload = {**_payload(), "company": None}

@@ -58,6 +58,7 @@ from .builder import build_sales_invoice
 from .contracts import PostingWorkItem
 from .idempotency import provenance_id
 from .posting_time import UTC_CLOCK, PostingStamp, apply_stamp, stamp_for
+from .vat_policy import VatRow
 
 
 def _negate(amount: str) -> str:
@@ -105,6 +106,7 @@ def build_reversing_invoice(
 	customer_for: Callable[[str], str],
 	posting_stamp: PostingStamp | None = None,
 	company: str | None = None,
+	vat: VatRow | None = None,
 ) -> dict:
 	"""Build the ERPNext return Sales-Invoice (credit note) payload for one ``reversal`` work-item.
 
@@ -119,6 +121,7 @@ def build_reversing_invoice(
 	(``stock_policy.link_void_to_original``), so a tender map changed since the sale can neither
 	block nor redirect the refund (Codex P2, PR #48). Any other kind never mirrors the sale's
 	tenders (a return pays out its own ``refundTenders`` — RT-16).
+	``vat`` (RT-1688) is the ORIGINAL invoice's included VAT row (``None`` when it carries none).
 	"""
 	if work_item.kind != "reversal":
 		raise ValueError(f"build_reversing_invoice expects a reversal work-item, got kind {work_item.kind!r}")
@@ -140,6 +143,7 @@ def build_reversing_invoice(
 		customer_for=customer_for,
 		mode_of_payment_for=_mode_from_original,
 		company=company,  # the glue replaces it with the original invoice's company (RT-378)
+		vat=vat,
 	)
 
 	# A credit note IS a Sales Invoice with is_return=1.
