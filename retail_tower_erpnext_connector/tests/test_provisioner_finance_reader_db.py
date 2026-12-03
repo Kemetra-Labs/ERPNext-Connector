@@ -117,8 +117,11 @@ class TestProvisionerFinanceReader(unittest.TestCase):
 		self.assertEqual(roles, {fr.ROLE})
 		perms = get_user_permissions(fr.SERVICE_USER).get("Company", [])
 		self.assertEqual([p.get("doc") for p in perms], [self.company])
-		own = frappe._dict(doctype="Account", name="RT1660 own", company=self.company)
-		other = frappe._dict(doctype="Account", name="RT1660 other", company="RT1660 Other Co")
+		# unsaved Documents: has_user_permission reads doc.meta, which a plain frappe._dict lacks
+		own = frappe.get_doc({"doctype": "Account", "account_name": "RT1660 own", "company": self.company})
+		other = frappe.get_doc(
+			{"doctype": "Account", "account_name": "RT1660 other", "company": "RT1660 Other Co"}
+		)
 		self.assertTrue(has_user_permission(own, user=fr.SERVICE_USER))
 		self.assertFalse(has_user_permission(other, user=fr.SERVICE_USER))
 
