@@ -100,7 +100,7 @@ class _Frappe(types.ModuleType):
 		posted=("B1", None),
 		sle=None,
 		ledger=None,
-		packed=False,
+		packed=None,
 	):
 		super().__init__("frappe")
 		self.ValidationError = type("ValidationError", (Exception,), {})
@@ -123,8 +123,9 @@ class _Frappe(types.ModuleType):
 		self.submit_error = None
 		# RT-1285: fields to override on the Stock Ledger Entry submit wrote for row 1 (a wrong warehouse or quantity).
 		self.sle = dict(sle or {})
-		# RT-1285 review: a ledger to return instead of the one row-1 SLE, and a Product Bundle (packed items).
-		self.ledger, self.packed = ledger, packed
+		# RT-1285 review: a ledger to return instead of the one row-1 SLE. RT-1632: the invoice's Packed Item rows
+		# (a Product Bundle) and their components' Items.
+		self.ledger, self.packed = ledger, list(packed or [])
 		self.db = types.SimpleNamespace(
 			get_value=self._get_value,
 			get_single_value=lambda doctype, field: "RT Company",
@@ -154,13 +155,14 @@ class _Frappe(types.ModuleType):
 		self.reads.append(doctype)
 		filters = filters or {}
 		if doctype == "Item":
-			return [dict(self.flags)]
+			components = {p["item_code"] for p in self.packed}
+			return [dict(self.flags), *({"name": code, "is_stock_item": 1} for code in sorted(components))]
 		if doctype == "Batch":
 			return [{"name": "B1", "item": self.batch_item}]
 		if doctype == "Sales Invoice Item":
 			return self._invoice_rows(filters)
 		if doctype == "Packed Item":
-			return [{"name": "packed-1"}] if self.packed else []
+			return [dict(p) for p in self.packed]
 		if doctype == "Stock Ledger Entry" and self.ledger is not None:
 			return list(self.ledger)
 		if doctype == "Stock Ledger Entry":
@@ -625,12 +627,65 @@ class TestStockLedgerCheck:
 		outcome, client, _store = _post(load_glue(fake), self._plain_sale())
 		_rejected(client, outcome, "StockLedgerMismatch: row 1: 0 Stock Ledger Entries")
 
-	def test_a_product_bundle_invoice_keeps_its_behaviour_and_is_not_ledger_checked(self, load_glue):
-		# RT-1285 review: ERPNext writes a bundle's SLEs for its packed items, not the invoice row. Until a bench run
-		# proves which row they name, an invoice with packed items is posted as before (known limit, PR body).
-		fake = _Frappe(
-			flags=_PLAIN_STOCK, packed=True, ledger=[{"voucher_detail_no": "packed-1", "actual_qty": -2.0}]
-		)
+	# RT-1632: a Product Bundle row is held to its packed components (bench: their SLEs name the invoice row).
+	_KIT_PACKED = (
+		{"idx": 1, "parent_detail_docname": "new-row-1", "item_code": "TEA", "qty": 4.0},
+		{"idx": 2, "parent_detail_docname": "new-row-1", "item_code": "SUGAR", "qty": 2.0},
+	)
+
+	@staticmethod
+	def _kit_ledger(sugar=-2.0):
+		return [
+			{"voucher_detail_no": "new-row-1", "item_code": "TEA", "actual_qty": -4.0, "warehouse": "Map WH"},
+			{
+				"voucher_detail_no": "new-row-1",
+				"item_code": "SUGAR",
+				"actual_qty": sugar,
+				"warehouse": "Map WH",
+			},
+		]
+
+	def test_a_product_bundle_sale_is_verified_against_its_packed_components(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, packed=self._KIT_PACKED, ledger=self._kit_ledger())
 		outcome, client, _store = _post(load_glue(fake), self._plain_sale())
 		assert outcome == "posted" and client.acks[0]["outcome"] == "posted"
-		assert "Packed Item" in fake.reads
+		assert {"Packed Item", "Stock Ledger Entry"} <= set(fake.reads)
+
+	def test_a_product_bundle_mismatch_in_the_savepoint_rolls_back_and_is_validation(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, packed=self._KIT_PACKED, ledger=self._kit_ledger(sugar=-1.0))
+		outcome, client, store = _post(load_glue(fake), self._plain_sale())
+		_rejected(
+			client,
+			outcome,
+			"StockLedgerMismatch: row 1: the Stock Ledger Entry for the bundle's packed component 'SUGAR' moved -1",
+		)
+		assert fake.events == ["savepoint", "insert", "submit", "rollback"] and store.writes == []
+
+	def test_a_product_bundle_with_a_missing_component_entry_rolls_back(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, packed=self._KIT_PACKED, ledger=self._kit_ledger()[:1])
+		outcome, client, _store = _post(load_glue(fake), self._plain_sale())
+		_rejected(
+			client, outcome, "StockLedgerMismatch: row 1: no Stock Ledger Entry for the bundle's packed"
+		)
+
+	def test_a_replay_of_a_persisted_mismatching_bundle_acks_reconciliation(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, packed=self._KIT_PACKED, ledger=self._kit_ledger(sugar=-1.0))
+		outcome, client, store = self._replay(load_glue, fake)
+		assert outcome == "reconciliation_required"
+		assert client.acks[0]["reason"]["message"].startswith(
+			"stock_ledger: row 1: the Stock Ledger Entry for"
+		)
+		assert fake.payloads == [] and store.writes == []
+
+	def test_a_bundle_whose_packed_items_cannot_be_read_is_transient_on_replay(self, load_glue):
+		fake = _Frappe(flags=_PLAIN_STOCK, packed=self._KIT_PACKED, ledger=self._kit_ledger())
+		real_get_all = fake.get_all
+
+		def get_all(doctype, **kwargs):
+			if doctype == "Packed Item":
+				raise TimeoutError("Lock wait timeout exceeded")
+			return real_get_all(doctype, **kwargs)
+
+		fake.get_all = get_all
+		outcome, _client, _store = self._replay(load_glue, fake)
+		assert outcome == "failed_transient"

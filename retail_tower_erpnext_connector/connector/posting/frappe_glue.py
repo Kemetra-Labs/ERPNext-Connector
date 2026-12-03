@@ -1534,16 +1534,15 @@ def _verify_stock_ledger(
 	persisted invoice by :func:`_existing_stock_mismatch` (``persisted``: a mismatch acks
 	``reconciliation_required``; a stock row with no entry is tolerated, see :func:`verify_stock_ledger`).
 
-	KNOWN LIMIT (review): an invoice with Packed Item rows (a Product Bundle) is NOT checked. ERPNext writes a
-	bundle's Stock Ledger Entries for its packed items, not the invoice row, and which row their
-	``voucher_detail_no`` names is not proven on the bench yet. Such an invoice posts exactly as before RT-1285
-	rather than being rejected on a guess.
+	RT-1632: a Product Bundle row is held to its Packed Item rows. ERPNext v16 writes one entry per packed stock
+	component, naming the bundle's Sales Invoice Item row in ``voucher_detail_no`` (bench evidence on RT-1632), so the
+	components' Items are read for their stock flag too.
 	"""
 	packed = frappe.get_all(
-		"Packed Item", filters={"parent": invoice, "parenttype": _SALES_INVOICE}, fields=["name"]
+		"Packed Item",
+		filters={"parent": invoice, "parenttype": _SALES_INVOICE},
+		fields=["idx", "parent_detail_docname", "item_code", "qty"],
 	)
-	if packed:
-		return
 	rows = frappe.get_all(
 		"Sales Invoice Item",
 		filters={"parent": invoice, "parenttype": _SALES_INVOICE},
@@ -1552,9 +1551,9 @@ def _verify_stock_ledger(
 	ledger = frappe.get_all(
 		"Stock Ledger Entry",
 		filters={"voucher_type": _SALES_INVOICE, "voucher_no": invoice, "is_cancelled": 0},
-		fields=["voucher_detail_no", "actual_qty", "warehouse"],
+		fields=["voucher_detail_no", "item_code", "actual_qty", "warehouse"],
 	)
-	codes = sorted({row["item_code"] for row in rows if row.get("item_code")})
+	codes = sorted({row["item_code"] for row in [*rows, *packed] if row.get("item_code")})
 	items = (
 		frappe.get_all("Item", filters={"name": ["in", codes]}, fields=["name", "is_stock_item"])
 		if codes
@@ -1568,6 +1567,7 @@ def _verify_stock_ledger(
 		inward=inward,
 		frozen_warehouse=frozen_warehouse,
 		persisted=persisted,
+		packed=packed,
 	)
 
 
