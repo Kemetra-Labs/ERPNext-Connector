@@ -4,9 +4,9 @@
 """RT-1694 (W10 I-9b) — the ``tenant.vat.apply`` handler (``provisioning-feed.yaml`` 1.3.0-draft, "VAT
 switch").
 
-The kind carries the owner's change of the VAT switch to a site that already exists. Backend-Core does
-not offer it until the kind leaves ``ReservedRequestKind``; this handler is deployed first, so the
-activation never meets a provisioner that skips it. The sequence, on the site named by
+The kind carries the owner's change of the VAT switch to a site that already exists. Backend-Core
+offers it only where the deployment sets ``RT_VAT_APPLY_ENABLED``, switched on after this handler is
+deployed on the ERP host, so the activation never meets a provisioner that skips it. The sequence, on the site named by
 ``erpnextSiteRef`` (``siteName``, ``template`` and ``locale`` are compatibility fields here):
 
 1. ``claimed``, keeping the ``leaseId`` (every later call sends it).
