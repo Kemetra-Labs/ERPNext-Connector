@@ -836,37 +836,93 @@ def _vat_state(company: str) -> dict:
 		pending = [str(a) for a in vat.plan(o)]
 	except vat.VatPlanError as exc:
 		pending = [f"blocked:{exc}"]
+	recorded = _vat_recorded()
 	return {
 		"version": vat.VERSION,
 		"pending": pending,
 		"registered": o.sales_template is not None and not o.sales_template_disabled,
+		# RT-1694: the revision the site holds and the value it chose (None: no fenced write yet).
+		"recorded": None
+		if recorded is None
+		else {"revisionId": recorded.revision_id, "registered": recorded.registered},
 	}
+
+
+def _vat_recorded(*, for_update: bool = False) -> vat.Recorded | None:
+	"""Read from ``tabDefaultValue`` itself, never ``frappe.db.get_default``: that reads the cached
+	``defaults`` hash, which a concurrent worker can refill with the old record between another
+	writer's cache clear and its commit, so the fence would compare against a stale value.
+
+	``for_update`` makes it a locking (current) read: under REPEATABLE READ a plain read returns the
+	transaction's snapshot, taken before the template lock, and could miss a record committed since."""
+	import frappe
+
+	raw = frappe.db.get_value(
+		"DefaultValue",
+		{"parent": "__default", "defkey": vat.RECORD_KEY},
+		"defvalue",
+		cache=False,
+		for_update=for_update,
+	)
+	return vat.parse_recorded(raw)
 
 
 def ensure_vat(args: dict) -> dict:
 	"""Bring the VAT step to ``vat.VERSION`` and set the switch to ``args["registered"]``: apply only
-	what :func:`vat.plan` finds missing, so a second run with the same value changes nothing."""
+	what :func:`vat.plan` finds missing, so a second run with the same value changes nothing.
+
+	RT-1694: with a ``revision_id`` key (a UUID or ``None``) the switch is FENCED: it and the recorded
+	revision are written in this transaction, under a row lock on the sales template, and only when the
+	revision comes after the recorded one; an older or equal revision changes nothing and still succeeds.
+	Without the key (an operator's manual run, RT-1688) the switch is set as asked and the record is
+	left as it is."""
 
 	try:
 		registered = vat.registered_arg(args)
+		fenced = "revision_id" in args
+		revision_id = vat.revision_arg(args) if fenced else None
 	except ValueError as exc:
 		raise OpError("permanently_rejected", str(exc)) from exc
 	company = _one_company(args)
 	try:
-		actions = vat.plan(observe_vat(company), registered)
+		actions = vat.plan(observe_vat(company), None if fenced else registered)
 	except vat.VatPlanError as exc:
 		raise OpError("conflict", str(exc)) from exc
 	for action in actions:
 		# Re-read before each action: a create earlier in the list names the account the rows use.
 		_VAT_APPLY[action.kind](company, observe_vat(company))
+	applied = [str(a) for a in actions]
+	if fenced:
+		applied += _vat_fenced_switch(company, registered, revision_id)
 	_commit()
 	return {
 		"ok": True,
 		"version": vat.VERSION,
 		"company": company,
 		"registered": registered,
-		"applied": [str(a) for a in actions],
+		"applied": applied,
 	}
+
+
+def _vat_fenced_switch(company: str, registered: bool, revision_id: str | None) -> list[str]:
+	"""Set the switch and the record for a newer revision; nothing for an older or equal one."""
+	import frappe
+
+	o = observe_vat(company)
+	# The row lock serialises two writers of this tenant (a late write of a cancelled request and its
+	# successor); the record is then read with a locking read, so the second sees the first one's
+	# committed record, not its own older snapshot.
+	template = frappe.get_doc(_SALES_TEMPLATE, o.sales_template, for_update=True)
+	if not vat.comes_after(revision_id, _vat_recorded(for_update=True)):
+		return ["fenced:older_revision"]
+	out = []
+	want_disabled = 0 if registered else 1
+	if int(template.disabled or 0) != want_disabled:
+		frappe.db.set_value(_SALES_TEMPLATE, template.name, "disabled", want_disabled)
+		out.append(f"{'enable' if registered else 'disable'}_sales_template:{vat.SALES_TEMPLATE_TITLE}")
+	frappe.db.set_default(vat.RECORD_KEY, vat.format_recorded(vat.Recorded(revision_id, registered)))
+	out.append(f"record_revision:{revision_id or 'none'}")
+	return out
 
 
 def _vat_create_account(company: str, o: vat.Observed, name: str = vat.ACCOUNT_NAME) -> None:

@@ -73,6 +73,11 @@ class ProvisioningRequest:
 	# 1.2.0-draft: the registration's stored site binding. On ``credential.rotate`` it, never
 	# ``site_name``, names the site; absent on the other kinds.
 	erpnext_site_ref: str | None = None
+	# 1.3.0-draft (RT-1694): the tenant's VAT switch and the revision it comes from, on
+	# ``tenant.provision``. ``vat_registered`` is ``None`` when Backend-Core sent no VAT fields (a release
+	# before RT-1694): the provisioner then leaves VAT alone.
+	vat_registered: bool | None = None
+	vat_revision_id: str | None = None
 
 	@classmethod
 	def from_wire(cls, wire: dict) -> ProvisioningRequest:
@@ -97,9 +102,26 @@ class ProvisioningRequest:
 				not_before=wire.get("notBefore"),
 				stores=tuple(Store(s["storeId"], s["displayName"]) for s in wire.get("stores", [])),
 				erpnext_site_ref=wire.get("erpnextSiteRef"),
+				vat_registered=_vat_registered(wire),
+				vat_revision_id=_uuid(wire["vatRevisionId"])
+				if wire.get("vatRevisionId") is not None
+				else None,
 			)
 		except (KeyError, TypeError, ValueError, AttributeError) as exc:
 			raise ValueError(f"malformed provisioning request: missing or invalid {exc}") from exc
+
+
+def _vat_registered(wire: dict) -> bool | None:
+	"""``vatRegistered`` when present (a boolean, with ``vatRevisionId`` beside it: fail closed), else
+	``None``."""
+	if ("vatRegistered" in wire) != ("vatRevisionId" in wire):
+		raise ValueError("vatRegistered and vatRevisionId must come together")
+	if "vatRegistered" not in wire:
+		return None
+	value = wire["vatRegistered"]
+	if not isinstance(value, bool):
+		raise ValueError("vatRegistered")
+	return value
 
 
 @dataclass(frozen=True)

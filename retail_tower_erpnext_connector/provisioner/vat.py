@@ -168,3 +168,67 @@ def registered_arg(args: dict) -> bool:
 	if not isinstance(value, bool):
 		raise ValueError("ensure_vat needs registered: true or false")
 	return value
+
+
+# --- RT-1694: the owner's revision and the site fence ---------------------------------------------
+#
+# provisioning-feed.yaml 1.3.0-draft "Revision order and the site fence": the site records the VAT
+# setting revision it holds next to the switch, and a fenced ``ensure_vat`` sets the switch (and the
+# record) only for a revision that comes after the recorded one. Revision ids of one tenant strictly
+# increase (UUIDv7, compared as lowercase text); ``None`` (the never-set default ``false``) comes first,
+# and a site with no record (provisioned before RT-1694, or never fenced) comes before everything.
+
+RECORD_KEY = "rt_vat_revision"  # a Frappe global default (tabDefaultValue): written in the site transaction
+_NULL_REVISION = "-"
+
+
+@dataclass(frozen=True)
+class Recorded:
+	"""The revision the site holds and the switch value that revision chose."""
+
+	revision_id: str | None
+	registered: bool
+
+
+def parse_recorded(raw: object) -> Recorded | None:
+	"""``"<revision id or -> <0|1>"`` -> :class:`Recorded`; a missing or unreadable record is ``None``."""
+	parts = str(raw or "").split()
+	if len(parts) != 2 or parts[1] not in ("0", "1"):
+		return None
+	revision = None if parts[0] == _NULL_REVISION else parts[0].lower()
+	return Recorded(revision, parts[1] == "1")
+
+
+def format_recorded(record: Recorded) -> str:
+	return f"{record.revision_id or _NULL_REVISION} {1 if record.registered else 0}"
+
+
+def comes_after(revision_id: str | None, recorded: Recorded | None) -> bool:
+	"""Whether a request's revision is newer than what the site holds (the fence)."""
+	if recorded is None:
+		return True
+	if revision_id is None:
+		return False  # the never-set default comes first: it is never newer than any record
+	return recorded.revision_id is None or revision_id.lower() > recorded.revision_id
+
+
+def revision_arg(args: dict) -> str | None:
+	"""The request's ``revision_id``: ``None`` or a lowercase UUID; anything else is refused."""
+	import uuid
+
+	value = args.get("revision_id")
+	if value is None:
+		return None
+	if not isinstance(value, str):
+		raise ValueError("ensure_vat revision_id must be a UUID or null")
+	try:
+		return str(uuid.UUID(value)).lower()
+	except ValueError as exc:
+		raise ValueError("ensure_vat revision_id must be a UUID or null") from exc
+
+
+def holds(recorded: Recorded | None, switch_on: bool, revision_id: str | None) -> bool:
+	"""``verified``: the site holds this revision (or a later one) and its switch is that record's value."""
+	return (
+		recorded is not None and not comes_after(revision_id, recorded) and switch_on == recorded.registered
+	)

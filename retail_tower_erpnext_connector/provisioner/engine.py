@@ -48,6 +48,7 @@ from .outcomes import (
 )
 from .rotate import ROTATE_KIND, CredentialRotator
 from .template import FISCAL_READINESS, TemplateSpec, locale_matches, spec_for
+from .vat import Recorded, holds
 
 __all__ = (
 	"CAPACITY",
@@ -298,6 +299,15 @@ class ProvisioningEngine:
 			self._gw.site_op(
 				site, "apply_template", {"template_id": spec.template_id, "template_version": spec.version}
 			)
+		# RT-1694 (feed 1.3.0-draft "VAT switch"): after the company template, the VAT accounts and
+		# templates with the owner's switch, fenced by the revision. A request without VAT fields (a
+		# Backend-Core release before RT-1694) leaves VAT alone.
+		if request.vat_registered is not None and not _vat_held(state, request):
+			self._gw.site_op(
+				site,
+				"ensure_vat",
+				{"registered": request.vat_registered, "revision_id": request.vat_revision_id},
+			)
 
 	@staticmethod
 	def _wizard_args(request, spec: TemplateSpec) -> dict:
@@ -393,6 +403,8 @@ class ProvisioningEngine:
 			"store maps": all(s.store_id in state["stores"] for s in request.stores),
 			"finance reader": state.get("finance_reader_pending") == [],
 		}
+		if request.vat_registered is not None:
+			checks["vat"] = _vat_held(state, request)
 		return [name for name, ok in checks.items() if not ok]
 
 	def _result(self, request, spec: TemplateSpec) -> dict:
@@ -415,6 +427,17 @@ class ProvisioningEngine:
 				for s in request.stores
 			],
 		}
+
+
+def _vat_held(state: dict, request: ProvisioningRequest) -> bool:
+	"""The site has the whole VAT step and holds the request's revision (or a later one), with the
+	switch that recorded revision chose."""
+	block = state.get("vat")
+	if not block or block.get("pending") != []:
+		return False
+	raw = block.get("recorded")
+	recorded = None if raw is None else Recorded(raw["revisionId"], bool(raw["registered"]))
+	return holds(recorded, bool(block.get("registered")), request.vat_revision_id)
 
 
 class _StepFailed(Exception):

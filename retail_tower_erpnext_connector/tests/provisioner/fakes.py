@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from retail_tower_erpnext_connector.connector import credential_slots
+from retail_tower_erpnext_connector.provisioner import vat
 from retail_tower_erpnext_connector.provisioner.errors import ErrorClass, ProvisioningError
 from retail_tower_erpnext_connector.provisioner.feed_client import Response
 from retail_tower_erpnext_connector.provisioner.gateway import SiteUnreadable
@@ -529,6 +530,8 @@ class FakeGateway:
 			return self._stage(s, args, secret)
 		if op == "confirm_credential":
 			return self._confirm(s)
+		if op == "ensure_vat":
+			return self._ensure_vat(s, args)
 		self._apply_op(s, op, args, secret)
 		return {"ok": True}
 
@@ -651,6 +654,29 @@ class FakeGateway:
 				if len(s["companies"]) == 1
 				else {}
 			),
+			**({"vat": self._vat_block(s)} if len(s["companies"]) == 1 else {}),
+		}
+
+	@staticmethod
+	def _ensure_vat(s: dict, args: dict) -> dict:
+		"""RT-1694: the structure, then the fenced switch, with ``vat.py``'s real ordering rule."""
+		s["vat_structure"] = True
+		revision = args["revision_id"]
+		if vat.comes_after(revision, s.get("vat_recorded")):
+			s["vat_on"] = args["registered"]
+			s["vat_recorded"] = vat.Recorded(revision, args["registered"])
+		return {"ok": True}
+
+	@staticmethod
+	def _vat_block(s: dict) -> dict:
+		recorded = s.get("vat_recorded")
+		return {
+			"version": vat.VERSION,
+			"pending": [] if s.get("vat_structure") else ["create_account:Output VAT 14%"],
+			"registered": bool(s.get("vat_on")),
+			"recorded": None
+			if recorded is None
+			else {"revisionId": recorded.revision_id, "registered": recorded.registered},
 		}
 
 	def count_sites(self) -> int:

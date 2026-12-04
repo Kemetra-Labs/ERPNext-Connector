@@ -9,6 +9,8 @@ The frappe-free tests in ``tests/provisioner/test_vat.py`` prove the plan/diff. 
 * the step is idempotent: a second run with the same switch applies nothing, and ``inspect`` reports
   nothing pending;
 * the switch is the template's ``disabled`` flag, and it starts off;
+* (RT-1694) a fenced write records the revision next to the switch, and an older or equal revision
+  changes nothing;
 * ERPNext's own tax engine, with the created template, keeps the grand total equal to the sum of the
   VAT-inclusive line amounts (the POS total) and splits it into net + 14% VAT, for odd amounts and
   several lines. This is the official-capability proof the posting slice relies on.
@@ -111,6 +113,29 @@ class TestProvisionerVat(unittest.TestCase):
 		self.assertEqual(self._ensure(True)["applied"], [])
 		off = self._ensure(False)
 		self.assertEqual(off["applied"], [f"disable_sales_template:{vat.SALES_TEMPLATE_TITLE}"])
+
+	# --- RT-1694: the fenced switch ------------------------------------------------------------------
+
+	REV_1 = "01900000-0000-7000-8000-000000000001"
+	REV_2 = "01900000-0000-7000-8000-000000000002"
+
+	def _fenced(self, registered, revision_id):
+		return self.ops.ensure_vat(
+			{"company": self.company, "registered": registered, "revision_id": revision_id}
+		)
+
+	def test_a_fenced_write_records_the_revision_and_an_older_one_changes_nothing(self):
+		frappe.db.set_default(vat.RECORD_KEY, "")  # this test's own starting point: no record
+		self._fenced(True, self.REV_2)
+		state = self._state()
+		self.assertTrue(state["registered"])
+		self.assertEqual(state["recorded"], {"revisionId": self.REV_2, "registered": True})
+		older = self._fenced(False, self.REV_1)
+		self.assertEqual(older["applied"], ["fenced:older_revision"])
+		self.assertTrue(self._state()["registered"])
+		same = self._fenced(False, self.REV_2)
+		self.assertEqual(same["applied"], ["fenced:older_revision"])
+		self.assertEqual(self._state()["recorded"], {"revisionId": self.REV_2, "registered": True})
 
 	# --- the official tax engine with this template --------------------------------------------------
 
