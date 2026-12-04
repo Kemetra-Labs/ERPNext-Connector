@@ -112,9 +112,19 @@ def _report() -> HeartbeatReport:
 		connector_version=_connector_version(),
 		erpnext_reachable=_erpnext_reachable(),
 		source_clock_at=format_source_clock(datetime.now(UTC)),
-		accepted_work_item_kinds=advertised_work_item_kinds(),
+		accepted_work_item_kinds=advertised_work_item_kinds(opening_writer_ready=_opening_writer_ready()),
 		back_dated_role=_back_dated_role(),
 	)
+
+
+def _opening_writer_ready() -> bool:
+	"""RT-1703: whether this site holds the opening write identity. A read failure advertises no opening kind."""
+	from ..posting.opening_writer import writer_ready
+
+	try:
+		return writer_ready()
+	except Exception:
+		return False
 
 
 def _send_heartbeat(request_id: str) -> None:

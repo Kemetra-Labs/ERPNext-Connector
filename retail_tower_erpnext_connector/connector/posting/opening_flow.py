@@ -120,6 +120,8 @@ class OpeningErpPort(Protocol):
 
 	def indexes_ready(self) -> bool: ...
 
+	def writer_ready(self) -> bool: ...
+
 	def company(self) -> str: ...
 
 	def company_currency(self, company: str) -> str: ...
@@ -552,8 +554,9 @@ def post_opening_stock(
 	problem = stock_shape_problem(work_item, body)
 	if problem:
 		raise _refuse("invalid_shape", problem)
-	if not port.indexes_ready():
-		return acker.transient()  # the unique provenance indexes are absent: pause, never post unguarded
+	if not port.indexes_ready() or not port.writer_ready():
+		# The unique provenance indexes or the opening write identity are absent: pause, never post unguarded.
+		return acker.transient()
 	stamp = (work_item.business_date, START_OF_DAY)
 	signature = stock_signature(body)
 	key = (STOCK_RECONCILIATION, work_item.source_system, work_item.external_id)
@@ -692,7 +695,7 @@ def post_opening_ledger(
 	problem = ledger_shape_problem(work_item, body)
 	if problem:
 		raise _refuse("invalid_shape", problem)
-	if not port.indexes_ready():
+	if not port.indexes_ready() or not port.writer_ready():
 		return acker.transient()
 	first_part = _stock_parts_ready(work_item, body, port)
 	if first_part == _WAIT:

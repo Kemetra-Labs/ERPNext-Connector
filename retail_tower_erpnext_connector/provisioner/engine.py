@@ -356,6 +356,10 @@ class ProvisioningEngine:
 		# independent of the company template; a site that already holds it gets no write.
 		if state.get("finance_reader_pending"):
 			self._gw.site_op(site, "ensure_finance_reader")
+		# RT-1703: the opening balance write identity (opening_writer.py), the same way. It writes nothing until
+		# Backend-Core emits an opening work item, which it does only for a lab or synthetic tenant (RT-1702).
+		if state.get("opening_writer_pending"):
+			self._gw.site_op(site, "ensure_opening_writer")
 
 	# --- step 4: the credential ------------------------------------------------------------------
 	def _credential_bound(self, request) -> None:
@@ -406,6 +410,7 @@ class ProvisioningEngine:
 			"posting currency": bool(state.get("posting_currency")),
 			"store maps": all(s.store_id in state["stores"] for s in request.stores),
 			"finance reader": state.get("finance_reader_pending") == [],
+			"opening writer": state.get("opening_writer_pending") == [],
 		}
 		if request.vat_registered is not None:
 			checks["vat"] = _vat_held(state, request)

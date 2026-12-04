@@ -62,7 +62,15 @@ class _Settings:
 
 class _Frappe(types.ModuleType):
 	def __init__(
-		self, settings=None, *, db_ok=True, role=None, holders=(), user="rt-connector@x", role_error=None
+		self,
+		settings=None,
+		*,
+		db_ok=True,
+		role=None,
+		holders=(),
+		user="rt-connector@x",
+		role_error=None,
+		opening_writer=False,
 	):
 		super().__init__("frappe")
 		self._logger = _Logger()
@@ -87,6 +95,9 @@ class _Frappe(types.ModuleType):
 			get_single_value=self._single_value,
 			set_single_value=lambda *a, **k: None,
 			commit=lambda: None,
+			# RT-1703: the opening write identity (connector/posting/opening_writer.writer_ready)
+			get_value=lambda doctype, name, field: 1 if opening_writer and doctype == "User" else None,
+			exists=lambda doctype, filters: opening_writer and doctype == "Has Role",
 		)
 		self.exceptions = types.SimpleNamespace()
 		self._role, self._role_error = role, role_error
@@ -197,6 +208,12 @@ class TestBeat:
 			"transfer_dispatch",
 			"transfer_receive",
 		]
+
+	def test_a_site_with_the_opening_write_identity_also_reports_the_opening_kinds(self, load):
+		fake, requests = _Frappe(opening_writer=True), _Requests()
+		load(fake, requests).run_heartbeat()
+		kinds = requests.calls[0]["json"]["acceptedWorkItemKinds"]
+		assert {"opening_stock", "opening_ledger"} <= set(kinds) and kinds == sorted(kinds)
 
 
 class TestBackDatedRole:

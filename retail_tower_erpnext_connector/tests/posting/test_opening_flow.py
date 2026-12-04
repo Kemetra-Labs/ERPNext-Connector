@@ -39,6 +39,7 @@ _ACCOUNTS = {
 class _Port:
 	def __init__(self) -> None:
 		self.ready = True
+		self.writer = True
 		self.currency = "EGP"
 		self.to_account: str | None = _TO
 		self.facts = {ITEM: PurchaseItemFacts(True, "Nos")}
@@ -57,6 +58,9 @@ class _Port:
 
 	def indexes_ready(self):
 		return self.ready
+
+	def writer_ready(self):
+		return self.writer
 
 	def company(self):
 		return "RT Co"
@@ -252,6 +256,12 @@ class TestOpeningStock:
 		outcome, _, _ = _run(port, _item(stock_wire()))
 		assert outcome == "failed_transient" and not port.submitted
 
+	def test_a_site_without_the_opening_write_identity_pauses_the_leg(self) -> None:
+		port = _Port()
+		port.writer = False
+		outcome, _, _ = _run(port, _item(stock_wire()))
+		assert outcome == "failed_transient" and not port.submitted
+
 	def test_a_duplicate_race_with_nothing_found_is_retried(self) -> None:
 		port = _Port()
 		port.duplicate_on_submit = True
@@ -278,6 +288,12 @@ def _posted_stock() -> _Port:
 
 
 class TestOpeningLedger:
+	def test_a_site_without_the_opening_write_identity_pauses_the_ledger(self) -> None:
+		port = _Port()
+		port.writer = False
+		outcome, _, _ = _run(port, _item(ledger_wire()))
+		assert outcome == "failed_transient" and not port.submitted
+
 	def test_waits_for_every_stock_part(self) -> None:
 		port = _Port()
 		outcome, _, _ = _run(port, _item(ledger_wire()))

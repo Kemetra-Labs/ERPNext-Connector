@@ -18,6 +18,7 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import ClassVar
 
 from retail_tower_erpnext_connector.connector import credential_slots
 from retail_tower_erpnext_connector.provisioner import vat
@@ -560,18 +561,24 @@ class FakeGateway:
 		self._apply_op(s, op, args, secret)
 		return {"ok": True}
 
+	# Operations whose only effect is one flag on the site.
+	_FLAG_OPS: ClassVar[dict[str, str]] = {
+		"reset_admin_password": "admin_reset",
+		"enable_scheduler": "scheduler",
+		"ensure_finance_reader": "finance_reader",
+		"ensure_opening_writer": "opening_writer",
+	}
+
 	@staticmethod
 	def _apply_op(s: dict, op: str, args: dict, secret: str | None) -> None:
-		if op == "reset_admin_password":
-			s["admin_reset"] = True
+		if op in FakeGateway._FLAG_OPS:
+			s[FakeGateway._FLAG_OPS[op]] = True
 		elif op == "setup_wizard":
 			s.update(
 				setup_complete=True, companies=[args["company_name"]], default_company=args["company_name"]
 			)
 		elif op == "apply_template":
 			s["template"] = {"id": args["template_id"], "version": args["template_version"]}
-		elif op == "enable_scheduler":
-			s["scheduler"] = True
 		elif op == "bootstrap_stores":
 			assert args.get("cash_mode_of_payment") == "Cash"
 			s["tenders"] = ["cash"]
@@ -581,8 +588,6 @@ class FakeGateway:
 					"warehouse": f"{st['displayName']} - RT",
 					"customer": "Retail Walk-in",
 				}
-		elif op == "ensure_finance_reader":
-			s["finance_reader"] = True
 		elif op == "bind_credential":
 			if not secret:
 				raise RuntimeError("bind without secret")
@@ -674,7 +679,11 @@ class FakeGateway:
 				{
 					"finance_reader_pending": []
 					if s.get("finance_reader")
-					else ["ensure_role:RT Finance Reader"]
+					else ["ensure_role:RT Finance Reader"],
+					# RT-1703: what the opening write identity lacks
+					"opening_writer_pending": []
+					if s.get("opening_writer")
+					else ["ensure_role:RT Opening Writer"],
 				}
 				if len(s["companies"]) == 1
 				else {}

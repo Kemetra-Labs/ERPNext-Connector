@@ -36,18 +36,23 @@ from .back_dated_role import BackDatedRole
 # RT-1692 held the purchase kinds back here until this build posted them. It posts all four now, and
 # connector-health 1.4.0-draft (RT-1691) lists them, so nothing is held back. A later kind that parses before it posts
 # goes here until its posting slice lands.
-# RT-1703: the opening kinds parse and post, but stay held back until the opening write identity (blueprint section 8
-# gate 2) lands and connector-health lists them; Backend-Core emits them only for a lab or synthetic tenant then.
-HELD_BACK_KINDS: frozenset[str] = frozenset({"opening_stock", "opening_ledger"})
+HELD_BACK_KINDS: frozenset[str] = frozenset()
+
+# RT-1703: the opening kinds post as the opening write identity, so a site advertises them only once the provisioner
+# has created that identity there (connector-health 1.5.0-draft lists them). Backend-Core emits them only for a lab or
+# synthetic tenant whose heartbeat lists both (RT-1702).
+OPENING_KINDS: frozenset[str] = frozenset({"opening_stock", "opening_ledger"})
 
 
-def advertised_work_item_kinds() -> tuple[str, ...]:
-	"""The ``acceptedWorkItemKinds`` this Connector reports: every kind it accepts and posts.
+def advertised_work_item_kinds(*, opening_writer_ready: bool = False) -> tuple[str, ...]:
+	"""The ``acceptedWorkItemKinds`` this Connector reports: every kind it accepts and can post on this site.
 
 	RT-1519: connector-health 1.3.0-draft lists the transfer kinds; 1.4.0-draft (RT-1691) lists the purchase kinds,
-	which this Connector posts since RT-1692.
+	which this Connector posts since RT-1692; 1.5.0-draft (RT-1703) lists the opening kinds, reported only when
+	``opening_writer_ready`` (the site holds the opening write identity).
 	"""
-	return tuple(sorted(WORK_ITEM_KINDS - HELD_BACK_KINDS))
+	held = HELD_BACK_KINDS | (frozenset() if opening_writer_ready else OPENING_KINDS)
+	return tuple(sorted(WORK_ITEM_KINDS - held))
 
 
 # spec-003 substrate: the request_id correlation travels on every call (RT-39).

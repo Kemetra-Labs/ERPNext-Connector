@@ -73,9 +73,40 @@ RIGHTS = (
 )
 
 
+@dataclass(frozen=True)
+class Identity:
+	"""One service identity: a custom role, its permlevel-0 Custom DocPerm rights per doctype, the reports whose
+	Custom Role must list it, and a service user that holds only that role. RT-1703 reuses this shape for the
+	opening write identity (``opening_writer.py``)."""
+
+	role: str
+	user: str
+	first_name: str
+	granted: dict[str, frozenset[str]]  # doctype -> the rights the role's row grants; every other right is 0
+	reports: tuple[str, ...] = ()
+
+	def doctypes(self) -> tuple[str, ...]:
+		return tuple(self.granted)
+
+	def wanted_rights(self, doctype: str) -> dict[str, int]:
+		granted = self.granted[doctype]
+		return {right: int(right in granted) for right in RIGHTS}
+
+
+IDENTITY = Identity(
+	role=ROLE,
+	user=SERVICE_USER,
+	first_name=SERVICE_USER_FIRST_NAME,
+	granted={
+		**{d: frozenset({"read", "report"}) for d in READ_REPORT_DOCTYPES},
+		**{d: frozenset({"read"}) for d in READ_ONLY_DOCTYPES},
+	},
+	reports=REPORTS,
+)
+
+
 def wanted_rights(doctype: str) -> dict[str, int]:
-	granted = {"read", "report"} if doctype in READ_REPORT_DOCTYPES else {"read"}
-	return {right: int(right in granted) for right in RIGHTS}
+	return IDENTITY.wanted_rights(doctype)
 
 
 @dataclass(frozen=True)
@@ -107,33 +138,33 @@ class Action:
 		return f"{self.kind}:{self.target}"
 
 
-def plan(o: Observed) -> list[Action]:
+def plan(o: Observed, identity: Identity = IDENTITY) -> list[Action]:
 	"""The changes that bring the site to this version, in apply order. Empty when nothing is missing."""
-	return [*_role_actions(o), *_user_actions(o)]
+	return [*_role_actions(o, identity), *_user_actions(o, identity)]
 
 
-def _role_actions(o: Observed) -> list[Action]:
+def _role_actions(o: Observed, identity: Identity) -> list[Action]:
 	out: list[Action] = []
 	if not o.role_exists or not o.role_desk_access:
-		out.append(Action("ensure_role", ROLE))
-	for doctype in (*READ_REPORT_DOCTYPES, *READ_ONLY_DOCTYPES):
+		out.append(Action("ensure_role", identity.role))
+	for doctype in identity.doctypes():
 		if not o.custom_perms.get(doctype):
 			out.append(Action("copy_standard_perms", doctype))
-		if o.role_rights.get(doctype) != wanted_rights(doctype):
+		if o.role_rights.get(doctype) != identity.wanted_rights(doctype):
 			out.append(Action("set_role_perm", doctype))
-	for report in REPORTS:
+	for report in identity.reports:
 		roles = o.report_roles.get(report)
-		if roles is None or ROLE not in roles:
+		if roles is None or identity.role not in roles:
 			out.append(Action("add_report_role", report))
 	return out
 
 
-def _user_actions(o: Observed) -> list[Action]:
+def _user_actions(o: Observed, identity: Identity) -> list[Action]:
 	out: list[Action] = []
 	if not o.user_exists:
-		out.append(Action("create_user", SERVICE_USER))
-	elif not o.user_enabled or o.user_roles != frozenset({ROLE}):
-		out.append(Action("set_user_roles", SERVICE_USER))
+		out.append(Action("create_user", identity.user))
+	elif not o.user_enabled or o.user_roles != frozenset({identity.role}):
+		out.append(Action("set_user_roles", identity.user))
 	for other in sorted(set(o.company_permissions) - {o.company}):
 		out.append(Action("remove_company_permission", other))
 	if o.company_permissions.get(o.company) is not True:

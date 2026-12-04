@@ -15,6 +15,10 @@ created in the Selling Settings defaults; the ERPNext Supplier whose ``rt_suppli
 ``partyRef`` (the purchase legs' mirror), created with the name only. A party of the same name made by hand is
 never adopted (fail closed). An existing mirror is never changed here: the purchase legs own the Supplier's details.
 
+Write identity (RT-1703): every insert and submit runs as the ``RT Opening Writer`` service user
+(``opening_writer.py``), so ERPNext's own permission checks apply to it; nothing here passes ``ignore_permissions``.
+Reads go through ``frappe.db`` as the poller's user.
+
 Proven by the bench test ``test_opening_db`` in CI.
 """
 
@@ -41,6 +45,8 @@ from .opening_flow import (
 	OpeningTransient,
 	StockRowReadBack,
 )
+from .opening_writer import as_opening_writer
+from .opening_writer import writer_ready as _writer_ready
 from .purchase_flow import PurchaseItemFacts
 from .warehouse_policy import FrozenWarehouseRejected, assert_postable_warehouse
 
@@ -71,6 +77,11 @@ class FrappeOpeningPort:
 	def indexes_ready(self) -> bool:
 		"""Every opening provenance index must exist as the exact unique constraint, or nothing is posted."""
 		return all(index_present(dt, name, cols) for dt, name, cols in OPENING_INDEXES)
+
+	@_reads
+	def writer_ready(self) -> bool:
+		"""The opening write identity exists on the site (the provisioner creates it), or nothing is posted."""
+		return _writer_ready()
 
 	@_reads
 	def company(self) -> str:
@@ -206,8 +217,9 @@ class FrappeOpeningPort:
 				f"a {doctype} named {name!r} exists and is not linked to this Retail Tower party; "
 				"an operator links or renames it",
 			)
-		doc = frappe.get_doc(build(party_ref, name))
-		doc.insert(ignore_permissions=True)
+		with as_opening_writer():
+			doc = frappe.get_doc(build(party_ref, name))
+			doc.insert()
 		return doc.name
 
 	def _customer_doc(self, party_ref: str, name: str) -> dict:
@@ -339,9 +351,11 @@ class FrappeOpeningPort:
 		"""Insert and submit one document as a unit; any failure rolls it back."""
 		frappe.db.savepoint(_SAVEPOINT)
 		try:
-			doc = frappe.get_doc(self._with_default_uom(payload))
-			doc.insert()
-			doc.submit()
+			payload = self._with_default_uom(payload)
+			with as_opening_writer():
+				doc = frappe.get_doc(payload)
+				doc.insert()
+				doc.submit()
 			return doc.name
 		except BaseException as exc:
 			self._rollback()

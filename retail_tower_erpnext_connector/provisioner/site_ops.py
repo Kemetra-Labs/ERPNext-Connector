@@ -25,6 +25,7 @@ import secrets
 from typing import Any
 
 from . import finance_reader as fr
+from . import opening_writer as ow
 from . import vat
 from .template import TemplateSpec, spec_for
 
@@ -49,6 +50,7 @@ def run(spec: dict) -> dict:
 		"enable_scheduler": lambda a, s: enable_scheduler(),
 		"bootstrap_stores": lambda a, s: bootstrap_stores(a),
 		"ensure_finance_reader": lambda a, s: ensure_finance_reader(a),
+		"ensure_opening_writer": lambda a, s: ensure_opening_writer(a),
 		"ensure_vat": lambda a, s: ensure_vat(a),
 		"bind_credential": lambda a, s: bind_credential(a, s),
 		"stage_pending_credential": lambda a, s: stage_pending_credential(a, s),
@@ -108,6 +110,9 @@ def inspect() -> dict:
 		if len(out["companies"]) == 1:  # RT-1660: what the finance read identity still lacks
 			out["finance_reader_pending"] = [
 				str(a) for a in fr.plan(observe_finance_reader(out["companies"][0]))
+			]
+			out["opening_writer_pending"] = [  # RT-1703: what the opening write identity still lacks
+				str(a) for a in ow.plan(observe_opening_writer(out["companies"][0]))
 			]
 			out["vat"] = _vat_state(out["companies"][0])  # RT-1688: structure pending + the switch
 	if "retail_tower_erpnext_connector" in apps:
@@ -386,20 +391,29 @@ def _custom_role_name(report: str) -> str | None:
 
 def observe_finance_reader(company: str) -> fr.Observed:
 	"""Read what the site holds of the finance read identity (no writes)."""
+	return _observe_identity(fr.IDENTITY, company)
+
+
+def observe_opening_writer(company: str) -> fr.Observed:
+	"""Read what the site holds of the opening write identity (no writes)."""
+	return _observe_identity(ow.IDENTITY, company)
+
+
+def _observe_identity(identity: fr.Identity, company: str) -> fr.Observed:
 	import frappe
 
 	custom_perms, role_rights = {}, {}
-	for doctype in (*fr.READ_REPORT_DOCTYPES, *fr.READ_ONLY_DOCTYPES):
+	for doctype in identity.doctypes():
 		custom_perms[doctype] = bool(frappe.db.exists("Custom DocPerm", {"parent": doctype}))
 		row = frappe.db.get_value(
 			"Custom DocPerm",
-			{"parent": doctype, "role": fr.ROLE, "permlevel": 0},
+			{"parent": doctype, "role": identity.role, "permlevel": 0},
 			list(fr.RIGHTS),
 			as_dict=True,
 		)
 		role_rights[doctype] = {r: int(row.get(r) or 0) for r in fr.RIGHTS} if row else None
 	report_roles = {}
-	for report in fr.REPORTS:
+	for report in identity.reports:
 		name = _custom_role_name(report)
 		report_roles[report] = (
 			frozenset(
@@ -410,12 +424,10 @@ def observe_finance_reader(company: str) -> fr.Observed:
 			if name
 			else None
 		)
-	user = frappe.db.get_value("User", fr.SERVICE_USER, ["name", "enabled"], as_dict=True)
+	user = frappe.db.get_value("User", identity.user, ["name", "enabled"], as_dict=True)
 	roles = (
 		frozenset(
-			frappe.get_all(
-				"Has Role", filters={"parent": fr.SERVICE_USER, "parenttype": "User"}, pluck="role"
-			)
+			frappe.get_all("Has Role", filters={"parent": identity.user, "parenttype": "User"}, pluck="role")
 		)
 		- _automatic_roles()
 		if user
@@ -425,14 +437,14 @@ def observe_finance_reader(company: str) -> fr.Observed:
 		row["for_value"]: bool(row["apply_to_all_doctypes"])
 		for row in frappe.get_all(
 			"User Permission",
-			filters={"user": fr.SERVICE_USER, "allow": "Company"},
+			filters={"user": identity.user, "allow": "Company"},
 			fields=["for_value", "apply_to_all_doctypes"],
 		)
 	}
 	return fr.Observed(
 		company=company,
-		role_exists=bool(frappe.db.exists("Role", fr.ROLE)),
-		role_desk_access=bool(frappe.db.get_value("Role", fr.ROLE, "desk_access")),
+		role_exists=bool(frappe.db.exists("Role", identity.role)),
+		role_desk_access=bool(frappe.db.get_value("Role", identity.role, "desk_access")),
 		custom_perms=custom_perms,
 		role_rights=role_rights,
 		report_roles=report_roles,
@@ -457,6 +469,20 @@ def ensure_finance_reader(args: dict) -> dict:
 	return {"ok": True, "version": fr.VERSION, "company": company, "applied": [str(a) for a in actions]}
 
 
+def ensure_opening_writer(args: dict) -> dict:
+	"""RT-1703: bring the opening write identity to ``opening_writer.VERSION``, as
+	:func:`ensure_finance_reader` does for the read identity (only what the plan finds missing)."""
+	import frappe
+
+	company = _one_company(args)
+	actions = ow.plan(observe_opening_writer(company))
+	for action in actions:
+		_OPENING_WRITER_APPLY[action.kind](action.target)
+	_commit()
+	frappe.clear_cache()
+	return {"ok": True, "version": ow.VERSION, "company": company, "applied": [str(a) for a in actions]}
+
+
 def _ensure_role(role: str) -> None:
 	import frappe
 
@@ -476,11 +502,11 @@ def _copy_standard_perms(doctype: str) -> None:
 	setup_custom_perms(doctype)  # copies the standard rows; a no-op when the list already exists
 
 
-def _set_role_perm(doctype: str) -> None:
+def _set_role_perm(identity: fr.Identity, doctype: str) -> None:
 	import frappe
 
-	rights = fr.wanted_rights(doctype)
-	name = frappe.db.get_value("Custom DocPerm", {"parent": doctype, "role": fr.ROLE, "permlevel": 0})
+	rights = identity.wanted_rights(doctype)
+	name = frappe.db.get_value("Custom DocPerm", {"parent": doctype, "role": identity.role, "permlevel": 0})
 	if name:
 		doc = frappe.get_doc("Custom DocPerm", name)
 		doc.update(rights)
@@ -492,14 +518,14 @@ def _set_role_perm(doctype: str) -> None:
 			"parent": doctype,
 			"parenttype": "DocType",
 			"parentfield": "permissions",
-			"role": fr.ROLE,
+			"role": identity.role,
 			"permlevel": 0,
 			**rights,
 		}
 	).insert(ignore_permissions=True)
 
 
-def _add_report_role(report: str) -> None:
+def _add_report_role(identity: fr.Identity, report: str) -> None:
 	"""Add the role to the report's Custom Role. A new Custom Role starts from the report's stock
 	roles, because a Custom Role replaces them (``Report.is_permitted``); an existing one keeps the
 	roles an operator gave it."""
@@ -508,33 +534,33 @@ def _add_report_role(report: str) -> None:
 	name = _custom_role_name(report)
 	if name:
 		doc = frappe.get_doc("Custom Role", name)
-		if not any(r.role == fr.ROLE for r in doc.roles):
-			doc.append("roles", {"role": fr.ROLE})
+		if not any(r.role == identity.role for r in doc.roles):
+			doc.append("roles", {"role": identity.role})
 			doc.save(ignore_permissions=True)
 		return
 	stock = frappe.get_all("Has Role", filters={"parent": report, "parenttype": "Report"}, pluck="role")
 	doc = frappe.new_doc("Custom Role")
 	doc.report = report
-	doc.set("roles", [{"role": r} for r in sorted({*stock, fr.ROLE})])
+	doc.set("roles", [{"role": r} for r in sorted({*stock, identity.role})])
 	doc.insert(ignore_permissions=True)
 
 
-def _create_user(email: str) -> None:
+def _create_user(identity: fr.Identity, email: str) -> None:
 	import frappe
 
 	frappe.get_doc(
 		{
 			"doctype": "User",
 			"email": email,
-			"first_name": fr.SERVICE_USER_FIRST_NAME,
+			"first_name": identity.first_name,
 			"send_welcome_email": 0,
 			"user_type": "System User",
-			"roles": [{"role": fr.ROLE}],
+			"roles": [{"role": identity.role}],
 		}
 	).insert(ignore_permissions=True)
 
 
-def _set_user_roles(email: str) -> None:
+def _set_user_roles(identity: fr.Identity, email: str) -> None:
 	"""Exactly the role (automatic roles kept as Frappe stores them), and enabled."""
 	import frappe
 
@@ -542,26 +568,26 @@ def _set_user_roles(email: str) -> None:
 	automatic = _automatic_roles()
 	keep = [r.role for r in doc.roles if r.role in automatic]
 	doc.enabled = 1
-	doc.set("roles", [{"role": r} for r in [*keep, fr.ROLE]])
+	doc.set("roles", [{"role": r} for r in [*keep, identity.role]])
 	doc.save(ignore_permissions=True)
 
 
-def _remove_company_permission(company: str) -> None:
+def _remove_company_permission(identity: fr.Identity, company: str) -> None:
 	import frappe
 
 	for name in frappe.get_all(
 		"User Permission",
-		filters={"user": fr.SERVICE_USER, "allow": "Company", "for_value": company},
+		filters={"user": identity.user, "allow": "Company", "for_value": company},
 		pluck="name",
 	):
 		frappe.delete_doc("User Permission", name, ignore_permissions=True, force=True)
 
 
-def _set_company_permission(company: str) -> None:
+def _set_company_permission(identity: fr.Identity, company: str) -> None:
 	import frappe
 
 	name = frappe.db.get_value(
-		"User Permission", {"user": fr.SERVICE_USER, "allow": "Company", "for_value": company}
+		"User Permission", {"user": identity.user, "allow": "Company", "for_value": company}
 	)
 	if name:
 		doc = frappe.get_doc("User Permission", name)
@@ -571,7 +597,7 @@ def _set_company_permission(company: str) -> None:
 	frappe.get_doc(
 		{
 			"doctype": "User Permission",
-			"user": fr.SERVICE_USER,
+			"user": identity.user,
 			"allow": "Company",
 			"for_value": company,
 			"apply_to_all_doctypes": 1,
@@ -579,16 +605,27 @@ def _set_company_permission(company: str) -> None:
 	).insert(ignore_permissions=True)
 
 
-_FINANCE_READER_APPLY = {
-	"ensure_role": _ensure_role,
-	"copy_standard_perms": _copy_standard_perms,
-	"set_role_perm": _set_role_perm,
-	"add_report_role": _add_report_role,
-	"create_user": _create_user,
-	"set_user_roles": _set_user_roles,
-	"remove_company_permission": _remove_company_permission,
-	"set_company_permission": _set_company_permission,
-}
+def _identity_apply(identity: fr.Identity) -> dict:
+	"""The site-side apply of every action kind :func:`fr.plan` can return, bound to one identity."""
+	return {
+		"ensure_role": _ensure_role,
+		"copy_standard_perms": _copy_standard_perms,
+		**{
+			kind: (lambda target, fn=fn: fn(identity, target))
+			for kind, fn in {
+				"set_role_perm": _set_role_perm,
+				"add_report_role": _add_report_role,
+				"create_user": _create_user,
+				"set_user_roles": _set_user_roles,
+				"remove_company_permission": _remove_company_permission,
+				"set_company_permission": _set_company_permission,
+			}.items()
+		},
+	}
+
+
+_FINANCE_READER_APPLY = _identity_apply(fr.IDENTITY)
+_OPENING_WRITER_APPLY = _identity_apply(ow.IDENTITY)
 
 
 def _site_naive(iso: str):

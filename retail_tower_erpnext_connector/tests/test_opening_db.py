@@ -14,7 +14,10 @@ both legs with the real :class:`FrappeOpeningPort`, so ERPNext itself writes the
   outstanding, and one Journal Entry "Opening Entry" for the residual balances;
 * Temporary Opening ends at zero;
 * a replay of both work items echoes the same documents and creates nothing;
-* a batch that would leave Temporary Opening non-zero is refused before anything is submitted.
+* a batch that would leave Temporary Opening non-zero is refused before anything is submitted;
+* every document and party mirror is written by the ``RT Opening Writer`` service user that
+  ``site_ops.ensure_opening_writer`` provisions (least role set, ERPNext's own permission checks apply), the
+  poller's session user is restored, and a site without that identity posts nothing.
 
 Isolation as in ``test_purchase_receipt_db``: the test transaction with ``frappe.db.commit`` patched to a no-op,
 rolled back in cleanup. Runs only on a bench (``bench --site <site> run-tests``); without a connected site it skips.
@@ -79,6 +82,7 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 		if len(companies) != 1:
 			self.skipTest("the site does not have exactly one Company")
 		self.company = companies[0]
+		self.addCleanup(frappe.clear_cache)  # after the rollback: the writer's role rows and user are cached
 		self.addCleanup(frappe.db.rollback)
 		patcher = mock.patch.object(frappe.db, "commit", lambda *args, **kwargs: None)
 		patcher.start()
@@ -103,6 +107,9 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 			self.skipTest("the chart has no warehouse, Temporary Opening, Cash or Equity account")
 		if self._temporary_balance() != 0:
 			self.skipTest("Temporary Opening is not zero on this site before the test")
+		self.ops = site_ops
+		self.writer = site_ops.ensure_opening_writer({"company": self.company})
+		print(f"RT-1703 bench opening writer: {self.writer}")
 		if not frappe.db.exists("Item", ITEM):
 			frappe.get_doc(
 				{
@@ -203,6 +210,7 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 		from retail_tower_erpnext_connector.connector.posting.uom import UomMap
 
 		client = _Client()
+		user = frappe.session.user
 		outcome = post_opening_work_item(
 			item,
 			client=client,
@@ -210,6 +218,7 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 			port=FrappeOpeningPort(),
 			uom_map=UomMap({"Nos": "Nos"}),
 		)
+		self.assertEqual(frappe.session.user, user)  # the write identity never leaks past the post
 		return outcome, client.acks[-1]
 
 	def _count(self, doctype, external_id):
@@ -281,6 +290,31 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 		self.assertEqual(self._count("Sales Invoice", f"opening_ledger:{BATCH}#receivable:R1"), 1)
 		self.assertEqual(self._count("Purchase Invoice", f"opening_ledger:{BATCH}#payable:P1"), 1)
 		self.assertEqual(frappe.db.count("Customer", {"rt_customer_ref": CUSTOMER_REF}), 1)
+
+		# Every write ran as the opening write identity, never as the poller's user.
+		from retail_tower_erpnext_connector.connector.posting.opening_writer import SERVICE_USER
+
+		owners = {
+			frappe.db.get_value(doctype, name, "owner")
+			for doctype, name in (
+				("Stock Reconciliation", sr.name),
+				("Sales Invoice", si.name),
+				("Purchase Invoice", pi.name),
+				("Journal Entry", je.name),
+				("Customer", si.customer),
+				("Supplier", pi.supplier),
+			)
+		}
+		self.assertEqual(owners, {SERVICE_USER})
+		self.assertEqual(self.ops.ensure_opening_writer({"company": self.company})["applied"], [])
+
+	def test_a_site_without_the_opening_write_identity_posts_nothing(self):
+		from retail_tower_erpnext_connector.connector.posting.opening_writer import SERVICE_USER
+
+		frappe.db.set_value("User", SERVICE_USER, "enabled", 0)
+		outcome, ack = self._post(self._stock_item())
+		self.assertEqual(outcome, "failed_transient", ack)
+		self.assertEqual(self._count("Stock Reconciliation", f"opening_stock:{PART}"), 0)
 
 	def test_a_batch_that_leaves_temporary_opening_non_zero_is_refused_before_anything_is_submitted(self):
 		item = self._wire(

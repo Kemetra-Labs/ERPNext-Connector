@@ -266,6 +266,10 @@ class TestHeartbeatAdvertisement:
 
 	def test_the_advertised_kinds_are_the_accepted_kinds_less_any_held_back(self):
 		# RT-1692 held the purchase kinds back until this Connector posted them; nothing is held back now.
-		from retail_tower_erpnext_connector.connector.health.heartbeat import HELD_BACK_KINDS
+		# RT-1703: the opening kinds are advertised only on a site that holds the opening write identity.
+		from retail_tower_erpnext_connector.connector.health.heartbeat import HELD_BACK_KINDS, OPENING_KINDS
 
-		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS
+		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS - OPENING_KINDS
+		assert (
+			set(advertised_work_item_kinds(opening_writer_ready=True)) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS
+		)
