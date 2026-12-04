@@ -173,6 +173,7 @@ class TestPatchAndInstall:
 			"ensure_stock_reconciliation_index",
 			"ensure_stock_entry_index",
 			"ensure_purchase_indexes",
+			"ensure_opening_indexes",
 			"ensure_give_back_item",
 		):
 			monkeypatch.setattr(schema, name, lambda n=name: calls.append(n))

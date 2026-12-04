@@ -315,7 +315,12 @@ class TestKindsAndHeartbeat:
 
 	def test_the_heartbeat_advertises_them_now_that_they_post(self):
 		# RT-1691: connector-health 1.4.0-draft lists the purchase kinds, and this build posts all four.
-		assert HELD_BACK_KINDS == frozenset()
+		assert not HELD_BACK_KINDS & {
+			"purchase_receipt",
+			"purchase_invoice",
+			"supplier_payment",
+			"purchase_return",
+		}
 		assert {
 			"purchase_receipt",
 			"purchase_invoice",

@@ -88,6 +88,14 @@ PURCHASE_CUSTOM_FIELDS = (
 	"Supplier-rt_supplier_ref",
 )
 
+# RT-1703: the opening Journal Entry's provenance fields and the Customer mirror key. NOT in REQUIRED_CUSTOM_FIELDS:
+# only the two opening kinds pause without them.
+OPENING_CUSTOM_FIELDS = (
+	"Journal Entry-rt_source_system",
+	"Journal Entry-rt_external_id",
+	"Customer-rt_customer_ref",
+)
+
 # ISO 4217 minor units for the currencies a Retail Tower tenant may post in. An unknown currency is
 # critical (never guessed): add it here when a tenant needs it.
 ISO_MINOR_UNITS = {

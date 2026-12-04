@@ -36,7 +36,9 @@ from .back_dated_role import BackDatedRole
 # RT-1692 held the purchase kinds back here until this build posted them. It posts all four now, and
 # connector-health 1.4.0-draft (RT-1691) lists them, so nothing is held back. A later kind that parses before it posts
 # goes here until its posting slice lands.
-HELD_BACK_KINDS: frozenset[str] = frozenset()
+# RT-1703: the opening kinds parse and post, but stay held back until the opening write identity (blueprint section 8
+# gate 2) lands and connector-health lists them; Backend-Core emits them only for a lab or synthetic tenant then.
+HELD_BACK_KINDS: frozenset[str] = frozenset({"opening_stock", "opening_ledger"})
 
 
 def advertised_work_item_kinds() -> tuple[str, ...]:

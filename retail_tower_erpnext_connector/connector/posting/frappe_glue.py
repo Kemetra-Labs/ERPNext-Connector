@@ -117,6 +117,8 @@ _SIGNAL_RECOVERED = "posting.recovered"
 
 # RT-1692: the purchase kinds (posting feed 1.19.0-draft), each posted by its own leg (``purchase_posting``).
 PURCHASE_KINDS = frozenset({"purchase_receipt", "purchase_invoice", "supplier_payment", "purchase_return"})
+# RT-1703: the opening balance kinds (posting feed 1.21.0-draft), each posted by its own leg (``opening_posting``).
+OPENING_KINDS = frozenset({"opening_stock", "opening_ledger"})
 
 
 def _ack_key(work_item: PostingWorkItem, outcome: str) -> str:
@@ -653,6 +655,14 @@ def post_work_item(
 			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
 		)
 
+	# RT-1703: an opening kind posts ERPNext's own opening documents (Stock Reconciliation "Opening Stock", opening
+	# invoices, an "Opening Entry" Journal Entry) through its own leg. The heartbeat holds both kinds back until the
+	# opening write identity lands; approved for lab and synthetic tenants only (RT-1684 comment 19798).
+	if work_item.kind in OPENING_KINDS:
+		return _post_opening(
+			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
+		)
+
 	key = key_for(work_item)
 
 	# T041 — idempotent replay: an already-posted key echoes the existing documentRef.
@@ -786,6 +796,25 @@ def _post_purchase(
 		uom_map=uom_map,
 	)
 	_log_signal("posting.purchase", work_item, correlation_id, outcome=outcome)
+	return outcome
+
+
+def _post_opening(
+	work_item: PostingWorkItem,
+	*,
+	client: PostingFeedClient,
+	store: IdempotencyStore,
+	uom_map: UomMap,
+	correlation_id: str,
+) -> str:
+	"""RT-1703 — post one opening work item (⏳ BENCH-VALIDATION: the port reads and writes ERPNext)."""
+	from .frappe_opening_port import FrappeOpeningPort
+	from .opening_posting import post_opening_work_item
+
+	outcome = post_opening_work_item(
+		work_item, client=client, store=store, port=FrappeOpeningPort(), uom_map=uom_map
+	)
+	_log_signal("posting.opening", work_item, correlation_id, outcome=outcome)
 	return outcome
 
 

@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.19.0-draft, including the RT-1692 purchase bodies, the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.21.0-draft, including the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -48,6 +48,10 @@ WORK_ITEM_KINDS: frozenset[str] = frozenset(
 		"purchase_invoice",
 		"supplier_payment",
 		"purchase_return",
+		# RT-1703 (posting feed 1.21.0-draft): parsed and posted here; NOT advertised in the heartbeat until the
+		# opening write identity lands, so Backend-Core does not emit them yet.
+		"opening_stock",
+		"opening_ledger",
 	}
 )
 
@@ -1434,6 +1438,235 @@ class PurchaseReturnPosting:
 		)
 
 
+# RT-1703 (posting feed 1.21.0-draft): the opening balance kinds reserved by RT-1701 and adopted here.
+_OPENING_STOCK_MAX_ROWS = 500
+_OPENING_UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_OPENING_STOCK_KEYS = (
+	"batchRef",
+	"partRef",
+	"partIndex",
+	"partCount",
+	"storeId",
+	"warehouseRef",
+	"currencyCode",
+	"lines",
+)
+_OPENING_STOCK_LINE_KEYS = ("lineRef", "erpnextItemRef", "quantity", "unit", "valuationRate")
+_OPENING_LEDGER_KEYS = (
+	"batchRef",
+	"currencyCode",
+	"stockParts",
+	"receivables",
+	"payables",
+	"journalLines",
+	"accountant",
+)
+_OPENING_INVOICE_KEYS = (
+	"rowRef",
+	"partyRef",
+	"partyName",
+	"legacyInvoiceNumber",
+	"postingDate",
+	"dueDate",
+	"outstandingAmount",
+)
+_OPENING_JOURNAL_KEYS = ("lineRef", "accountRef", "debit", "credit")
+_OPENING_ACCOUNTANT_KEYS = ("name", "signedOn", "fileSha256")
+
+
+def _calendar_date(raw: object, where: str) -> str:
+	if not isinstance(raw, str) or not _CALENDAR_DATE_RE.fullmatch(raw):
+		raise ValueError(f"{where} must be a calendar date (YYYY-MM-DD), got {raw!r}")
+	date.fromisoformat(raw)
+	return raw
+
+
+def _bounded_list(raw: object, where: str, limit: int, parse, *, minimum: int = 0) -> tuple:  # type: ignore[no-untyped-def]
+	if not isinstance(raw, list) or not minimum <= len(raw) <= limit:
+		raise ValueError(f"{where} must hold {minimum}..{limit} entries")
+	return _parse_list(raw, where, parse)
+
+
+@dataclass(frozen=True)
+class OpeningStockLine:
+	"""012 ``OpeningStockLine`` — a counted quantity on hand at the cutover, at the merchant's declared unit cost."""
+
+	line_ref: str
+	item_code: str
+	quantity: str
+	unit: str
+	valuation_rate: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> OpeningStockLine:
+		wire = _require_object(wire, "OpeningStockLine")
+		_reject_unknown_keys(wire, _OPENING_STOCK_LINE_KEYS, "OpeningStockLine", "opening")
+		item = ErpnextItemRef.from_wire(
+			_require_object(wire["erpnextItemRef"], "OpeningStockLine.erpnextItemRef")
+		)
+		return cls(
+			line_ref=_non_empty_str(wire["lineRef"], "OpeningStockLine.lineRef"),
+			item_code=item.name,
+			quantity=_purchase_quantity(wire["quantity"], "OpeningStockLine"),
+			unit=_bounded_str(wire["unit"], "OpeningStockLine.unit", 140),
+			valuation_rate=_non_negative_amount(wire, "valuationRate", "OpeningStockLine"),
+		)
+
+
+@dataclass(frozen=True)
+class OpeningStockPosting:
+	"""012 ``OpeningStockPosting`` — one warehouse part of an opening batch: one Stock Reconciliation (Opening Stock)."""
+
+	batch_ref: str
+	part_ref: str
+	part_index: int
+	part_count: int
+	store_id: str
+	warehouse: str
+	currency_code: str
+	lines: tuple[OpeningStockLine, ...]
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> OpeningStockPosting:
+		wire = _require_object(wire, "OpeningStockPosting")
+		_reject_unknown_keys(wire, _OPENING_STOCK_KEYS, "OpeningStockPosting", "opening")
+		warehouse = _parse_warehouse_ref(wire["warehouseRef"], "OpeningStockPosting.warehouseRef")
+		return cls(
+			batch_ref=_non_empty_str(wire["batchRef"], "OpeningStockPosting.batchRef"),
+			part_ref=_non_empty_str(wire["partRef"], "OpeningStockPosting.partRef"),
+			part_index=_positive_int(wire["partIndex"], "OpeningStockPosting.partIndex"),
+			part_count=_positive_int(wire["partCount"], "OpeningStockPosting.partCount"),
+			store_id=_non_empty_str(wire["storeId"], "OpeningStockPosting.storeId"),
+			warehouse=warehouse["name"],  # type: ignore[index]
+			currency_code=_currency(wire["currencyCode"], "OpeningStockPosting"),
+			lines=_purchase_rows(
+				wire["lines"],
+				"OpeningStockPosting.lines",
+				OpeningStockLine.from_wire,
+				_OPENING_STOCK_MAX_ROWS,
+			),
+		)
+
+
+@dataclass(frozen=True)
+class OpeningInvoiceRow:
+	"""012 ``OpeningInvoiceRow`` — one open customer or supplier invoice of the previous books."""
+
+	row_ref: str
+	party_ref: str
+	party_name: str
+	legacy_invoice_number: str
+	posting_date: str
+	due_date: str
+	outstanding_amount: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> OpeningInvoiceRow:
+		wire = _require_object(wire, "OpeningInvoiceRow")
+		_reject_unknown_keys(wire, _OPENING_INVOICE_KEYS, "OpeningInvoiceRow", "opening")
+		return cls(
+			row_ref=_non_empty_str(wire["rowRef"], "OpeningInvoiceRow.rowRef"),
+			party_ref=_non_empty_str(wire["partyRef"], "OpeningInvoiceRow.partyRef"),
+			party_name=_bounded_str(wire["partyName"], "OpeningInvoiceRow.partyName", 140),
+			legacy_invoice_number=_bounded_str(
+				wire["legacyInvoiceNumber"], "OpeningInvoiceRow.legacyInvoiceNumber", 140
+			),
+			posting_date=_calendar_date(wire["postingDate"], "OpeningInvoiceRow.postingDate"),
+			due_date=_calendar_date(wire["dueDate"], "OpeningInvoiceRow.dueDate"),
+			outstanding_amount=_positive_amount(wire, "outstandingAmount", "OpeningInvoiceRow"),
+		)
+
+
+@dataclass(frozen=True)
+class OpeningJournalLine:
+	"""012 ``OpeningJournalLine`` — one residual opening balance; exactly one of debit and credit is above zero."""
+
+	line_ref: str
+	account: str
+	debit: str
+	credit: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> OpeningJournalLine:
+		wire = _require_object(wire, "OpeningJournalLine")
+		_reject_unknown_keys(wire, _OPENING_JOURNAL_KEYS, "OpeningJournalLine", "opening")
+		debit = _non_negative_amount(wire, "debit", "OpeningJournalLine")
+		credit = _non_negative_amount(wire, "credit", "OpeningJournalLine")
+		if (Decimal(debit) > 0) == (Decimal(credit) > 0) or "0" not in (debit, credit):
+			raise ValueError(
+				'OpeningJournalLine must carry exactly one of debit and credit above zero, the other "0"'
+			)
+		return cls(
+			line_ref=_non_empty_str(wire["lineRef"], "OpeningJournalLine.lineRef"),
+			account=_bounded_str(wire["accountRef"], "OpeningJournalLine.accountRef", 140),
+			debit=debit,
+			credit=credit,
+		)
+
+
+@dataclass(frozen=True)
+class OpeningAccountantSignOff:
+	"""012 ``OpeningAccountantSignOff`` — who signed the opening balance sheet and the digest of the signed file."""
+
+	name: str
+	signed_on: str
+	file_sha256: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> OpeningAccountantSignOff:
+		wire = _require_object(wire, "OpeningAccountantSignOff")
+		_reject_unknown_keys(wire, _OPENING_ACCOUNTANT_KEYS, "OpeningAccountantSignOff", "opening")
+		digest = wire["fileSha256"]
+		if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+			raise ValueError("OpeningAccountantSignOff.fileSha256 must be 64 lowercase hex characters")
+		return cls(
+			name=_bounded_str(wire["name"], "OpeningAccountantSignOff.name", 140),
+			signed_on=_calendar_date(wire["signedOn"], "OpeningAccountantSignOff.signedOn"),
+			file_sha256=digest,
+		)
+
+
+def _stock_part_key(raw: object) -> str:
+	if not isinstance(raw, str) or not re.fullmatch(rf"opening_stock:{_OPENING_UUID_RE}", raw):
+		raise ValueError(f"OpeningLedgerPosting.stockParts entries must be opening_stock:<uuid>, got {raw!r}")
+	return raw
+
+
+@dataclass(frozen=True)
+class OpeningLedgerPosting:
+	"""012 ``OpeningLedgerPosting`` — the non-stock opening balances of a batch, after every stock part."""
+
+	batch_ref: str
+	currency_code: str
+	stock_parts: tuple[str, ...]
+	receivables: tuple[OpeningInvoiceRow, ...]
+	payables: tuple[OpeningInvoiceRow, ...]
+	journal_lines: tuple[OpeningJournalLine, ...]
+	accountant: OpeningAccountantSignOff
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> OpeningLedgerPosting:
+		wire = _require_object(wire, "OpeningLedgerPosting")
+		_reject_unknown_keys(wire, _OPENING_LEDGER_KEYS, "OpeningLedgerPosting", "opening")
+		parts = _bounded_list(wire["stockParts"], "OpeningLedgerPosting.stockParts", 2000, _stock_part_key)
+		if len(set(parts)) != len(parts):
+			raise ValueError("OpeningLedgerPosting.stockParts entries must be unique")
+		where = "OpeningLedgerPosting"
+		return cls(
+			batch_ref=_non_empty_str(wire["batchRef"], f"{where}.batchRef"),
+			currency_code=_currency(wire["currencyCode"], where),
+			stock_parts=parts,
+			receivables=_bounded_list(
+				wire["receivables"], f"{where}.receivables", 1000, OpeningInvoiceRow.from_wire
+			),
+			payables=_bounded_list(wire["payables"], f"{where}.payables", 1000, OpeningInvoiceRow.from_wire),
+			journal_lines=_bounded_list(
+				wire["journalLines"], f"{where}.journalLines", 500, OpeningJournalLine.from_wire
+			),
+			accountant=OpeningAccountantSignOff.from_wire(wire["accountant"]),  # type: ignore[arg-type]
+		)
+
+
 @dataclass(frozen=True)
 class CountRefusal:
 	"""012 ``CountRefusal`` — a typed refusal that rides an existing ack category."""
@@ -1481,6 +1714,8 @@ _BODY_OF_KIND = {
 	"purchase_invoice": "purchaseInvoice",
 	"supplier_payment": "supplierPayment",
 	"purchase_return": "purchaseReturn",
+	"opening_stock": "openingStock",
+	"opening_ledger": "openingLedger",
 }
 _BODY_PARSERS = {
 	"count": lambda raw: CountPosting.from_wire(raw),
@@ -1490,11 +1725,13 @@ _BODY_PARSERS = {
 	"purchaseInvoice": lambda raw: PurchaseInvoicePosting.from_wire(raw),
 	"supplierPayment": lambda raw: SupplierPaymentPosting.from_wire(raw),
 	"purchaseReturn": lambda raw: PurchaseReturnPosting.from_wire(raw),
+	"openingStock": lambda raw: OpeningStockPosting.from_wire(raw),
+	"openingLedger": lambda raw: OpeningLedgerPosting.from_wire(raw),
 }
 
 
 def _parse_bodies(kind: str, raw: Mapping[str, object]) -> dict[str, object]:
-	"""The kind-specific shape rule (posting feed 1.19.0-draft): exactly one body, chosen by ``kind``.
+	"""The kind-specific shape rule (posting feed 1.21.0-draft): exactly one body, chosen by ``kind``.
 
 	A sale or reversal item carries ``sale`` and no other body. Every other kind carries its own body (see
 	``_BODY_OF_KIND``) and none of ``sale``, ``reversalOf`` or another body. Any other mix is a malformed item
@@ -1538,6 +1775,9 @@ class PostingWorkItem:
 	purchase_invoice: PurchaseInvoicePosting | None = None
 	supplier_payment: SupplierPaymentPosting | None = None
 	purchase_return: PurchaseReturnPosting | None = None
+	# RT-1703: the body of an opening kind (``sale`` is then None).
+	opening_stock: OpeningStockPosting | None = None
+	opening_ledger: OpeningLedgerPosting | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> PostingWorkItem:
@@ -1558,6 +1798,8 @@ class PostingWorkItem:
 				"purchaseInvoice": wire.get("purchaseInvoice"),
 				"supplierPayment": wire.get("supplierPayment"),
 				"purchaseReturn": wire.get("purchaseReturn"),
+				"openingStock": wire.get("openingStock"),
+				"openingLedger": wire.get("openingLedger"),
 			},
 		)
 		sale = None if raw_sale is None else Sale.from_wire(raw_sale)  # type: ignore[arg-type]
@@ -1582,6 +1824,8 @@ class PostingWorkItem:
 			purchase_invoice=parsed.get("purchaseInvoice"),  # type: ignore[arg-type]
 			supplier_payment=parsed.get("supplierPayment"),  # type: ignore[arg-type]
 			purchase_return=parsed.get("purchaseReturn"),  # type: ignore[arg-type]
+			opening_stock=parsed.get("openingStock"),  # type: ignore[arg-type]
+			opening_ledger=parsed.get("openingLedger"),  # type: ignore[arg-type]
 		)
 
 	@property

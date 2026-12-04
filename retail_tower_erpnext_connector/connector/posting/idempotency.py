@@ -87,11 +87,14 @@ def provenance_id(work_item: PostingWorkItem) -> str:
 		"purchase_invoice",
 		"supplier_payment",
 		"purchase_return",
+		"opening_stock",
+		"opening_ledger",
 	):
 		# `inventory_count` (RT-1422): `external_id` IS the provenance key `count:<sessionId>[:<chunk>]`.
 		# The transfer legs (RT-1514): `transfer_dispatch:<transferId>` and `transfer_receipt:<receiptId>` (888, 889).
 		# The purchase kinds (RT-1692): `goods_receipt:`, `supplier_invoice:`, `supplier_payment:`,
 		# `supplier_return:` + the Retail Tower document id, one per document.
+		# The opening kinds (RT-1703): `opening_stock:<partRef>` and `opening_ledger:<batchRef>`.
 		return work_item.external_id
 	raise ValueError(f"provenance_id: unexpected work-item kind {work_item.kind!r}")
 

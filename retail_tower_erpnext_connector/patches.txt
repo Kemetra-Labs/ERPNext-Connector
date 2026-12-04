@@ -19,3 +19,6 @@ retail_tower_erpnext_connector.patches.stock_entry_unique_provenance
 # (rt_supplier_ref), with a duplicate preflight (fail closed): the purchase kinds are exactly-once only while
 # they exist.
 retail_tower_erpnext_connector.patches.purchase_unique_provenance
+# RT-1703: UNIQUE provenance on Journal Entry and on Customer (rt_customer_ref), with a duplicate preflight (fail
+# closed): the opening kinds are exactly-once only while they exist.
+retail_tower_erpnext_connector.patches.opening_unique_provenance

@@ -60,6 +60,11 @@ fixtures = [
 					"Purchase Receipt Item-rt_line_ref",
 					"Purchase Invoice Item-rt_line_ref",
 					"Supplier-rt_supplier_ref",
+					# RT-1703: the provenance of an opening Journal Entry (unique key) and the Retail Tower
+					# customer an opening receivable's Customer mirrors.
+					"Journal Entry-rt_source_system",
+					"Journal Entry-rt_external_id",
+					"Customer-rt_customer_ref",
 				],
 			]
 		],

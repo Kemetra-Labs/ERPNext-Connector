@@ -268,5 +268,51 @@
   "print_hide": 1,
   "translatable": 0,
   "description": "The Retail Tower supplier this ERPNext Supplier mirrors (RT-1692). Unique; set by the Retail Tower connector, which updates the name and tax id from Retail Tower. Do not edit."
+ },
+ {
+  "doctype": "Custom Field",
+  "name": "Journal Entry-rt_source_system",
+  "dt": "Journal Entry",
+  "fieldname": "rt_source_system",
+  "label": "RT Source System",
+  "fieldtype": "Data",
+  "length": 100,
+  "insert_after": "posting_date",
+  "read_only": 1,
+  "no_copy": 1,
+  "print_hide": 1,
+  "translatable": 0,
+  "description": "Data-Pulse-2 sourceSystem provenance of an opening_ledger work item's opening Journal Entry (posting feed 1.21.0-draft, RT-1703). Set by the Retail Tower connector; part of the (rt_source_system, rt_external_id) idempotency key. Do not edit."
+ },
+ {
+  "doctype": "Custom Field",
+  "name": "Journal Entry-rt_external_id",
+  "dt": "Journal Entry",
+  "fieldname": "rt_external_id",
+  "label": "RT External Id",
+  "fieldtype": "Data",
+  "length": 200,
+  "insert_after": "rt_source_system",
+  "read_only": 1,
+  "no_copy": 1,
+  "print_hide": 1,
+  "translatable": 0,
+  "description": "opening_ledger:<batchRef>#journal provenance of an opening Journal Entry (RT-1703). With rt_source_system forms the idempotency key; the connector looks it up across Draft, submitted and cancelled documents. Do not edit."
+ },
+ {
+  "doctype": "Custom Field",
+  "name": "Customer-rt_customer_ref",
+  "dt": "Customer",
+  "fieldname": "rt_customer_ref",
+  "label": "RT Customer Ref",
+  "fieldtype": "Data",
+  "length": 36,
+  "unique": 1,
+  "insert_after": "customer_name",
+  "read_only": 1,
+  "no_copy": 1,
+  "print_hide": 1,
+  "translatable": 0,
+  "description": "The Retail Tower customer this ERPNext Customer mirrors for an opening receivable (RT-1703). Unique; set by the Retail Tower connector. Do not edit."
  }
 ]
