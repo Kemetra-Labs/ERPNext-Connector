@@ -26,6 +26,7 @@ from retail_tower_erpnext_connector.provisioner.feed_client import Response
 from retail_tower_erpnext_connector.provisioner.gateway import SiteUnreadable
 
 ROTATE = "credential.rotate"
+VAT_APPLY = "tenant.vat.apply"
 ADOPTED_SITE = "lab.localhost"
 REGISTRATION = "3d2c7f60-91a4-4c0b-9f3e-6f1c2a8b4e55"
 LEASE_HEADER = "Provisioning-Lease-Id"
@@ -93,6 +94,11 @@ class FakeRequestState:
 	@property
 	def rotate(self) -> bool:
 		return self.wire["kind"] == ROTATE
+
+	@property
+	def leased(self) -> bool:
+		"""The kinds with a ``leaseId`` and no ``succeeded`` outcome (rotate, RT-1694 ``tenant.vat.apply``)."""
+		return self.wire["kind"] in (ROTATE, VAT_APPLY)
 
 
 def make_wire(**over) -> dict:
@@ -209,7 +215,7 @@ class FakeFeed:
 		state = self.requests.get(rid)
 		if state is None:
 			return _err(404, "not_found")
-		if state.rotate:
+		if state.leased:
 			return self._rotate_request(state, path, json or {}, headers)
 		if path.endswith("/steps"):
 			return self._ack(state, json or {}, headers)
@@ -328,8 +334,27 @@ class FakeFeed:
 		s.max_attempt = body["attempt"]
 		s.lease_expires = self.clock() + timedelta(seconds=LEASE_S)
 		s.steps.append((step, body["outcome"]))
+		if s.wire["kind"] == VAT_APPLY and step == "verified" and body["outcome"] == "done":
+			# RT-1694: Backend-Core records ``succeeded`` on this acknowledgement.
+			s.terminal = s.status = "succeeded"
+			s.final_lease_id = s.lease_id
 		self.plan.hit(f"feed.ack:{step}", "after")
 		return Response(200, {}, self._ack_result(s, step))
+
+	def add_vat_apply(self, **over) -> FakeRequestState:
+		"""A ``tenant.vat.apply`` request: the adopted site's binding in ``erpnextSiteRef``, no stores."""
+		wire = make_wire(
+			kind=VAT_APPLY,
+			erpnextSiteRef=ADOPTED_SITE,
+			stores=[],
+			vatRegistered=True,
+			vatRevisionId="01900000-0000-7000-8000-000000000002",
+		)
+		wire.pop("legalName")
+		wire.update(over)
+		state = FakeRequestState(wire=wire)
+		self.requests[wire["provisioningRequestId"]] = state
+		return state
 
 	@staticmethod
 	def _ack_result(s: FakeRequestState, step: str) -> dict:

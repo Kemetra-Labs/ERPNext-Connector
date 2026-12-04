@@ -48,7 +48,8 @@ from .outcomes import (
 )
 from .rotate import ROTATE_KIND, CredentialRotator
 from .template import FISCAL_READINESS, TemplateSpec, locale_matches, spec_for
-from .vat import Recorded, holds
+from .vat import site_holds
+from .vat_apply import VAT_APPLY_KIND, VatApplier
 
 __all__ = (
 	"CAPACITY",
@@ -105,6 +106,9 @@ class ProvisioningEngine:
 		if request.kind == ROTATE_KIND:  # RT-1362 S3: its own sequence (rotate.py)
 			rotator = CredentialRotator(self._gw, self._feed, self._c, clock=self._clock, sleep=self._sleep)
 			return rotator.process(request)
+		if request.kind == VAT_APPLY_KIND:  # RT-1694: the owner's VAT switch on an existing site
+			applier = VatApplier(self._gw, self._feed, self._c, clock=self._clock, sleep=self._sleep)
+			return applier.process(request)
 		if request.kind != "tenant.provision":
 			LOG.info("skipping request of kind %s: no handler in this provisioner", request.kind)
 			return SKIPPED
@@ -430,14 +434,7 @@ class ProvisioningEngine:
 
 
 def _vat_held(state: dict, request: ProvisioningRequest) -> bool:
-	"""The site has the whole VAT step and holds the request's revision (or a later one), with the
-	switch that recorded revision chose."""
-	block = state.get("vat")
-	if not block or block.get("pending") != []:
-		return False
-	raw = block.get("recorded")
-	recorded = None if raw is None else Recorded(raw["revisionId"], bool(raw["registered"]))
-	return holds(recorded, bool(block.get("registered")), request.vat_revision_id)
+	return site_holds(state.get("vat"), request.vat_revision_id)
 
 
 class _StepFailed(Exception):

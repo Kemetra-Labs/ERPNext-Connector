@@ -232,3 +232,14 @@ def holds(recorded: Recorded | None, switch_on: bool, revision_id: str | None) -
 	return (
 		recorded is not None and not comes_after(revision_id, recorded) and switch_on == recorded.registered
 	)
+
+
+def site_holds(block: dict | None, revision_id: str | None) -> bool:
+	"""``inspect``'s VAT block: the whole step is there and the site holds ``revision_id`` (or a later
+	one), with the switch that recorded revision chose. Shared by ``tenant.provision`` and
+	``tenant.vat.apply``."""
+	if not block or block.get("pending") != []:
+		return False
+	raw = block.get("recorded")
+	recorded = None if raw is None else Recorded(raw["revisionId"], bool(raw["registered"]))
+	return holds(recorded, bool(block.get("registered")), revision_id)
