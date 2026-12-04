@@ -188,8 +188,12 @@ class TestBeat:
 		load(fake, requests).run_heartbeat()
 		assert requests.calls[0]["json"]["acceptedWorkItemKinds"] == [
 			"inventory_count",
+			"purchase_invoice",
+			"purchase_receipt",
+			"purchase_return",
 			"reversal",
 			"sale_post",
+			"supplier_payment",
 			"transfer_dispatch",
 			"transfer_receive",
 		]

@@ -8,7 +8,7 @@ Pure orchestration over an injected :class:`PurchaseErpPort` (the Frappe-backed 
 ``frappe_purchase_port``; nothing here imports frappe, so every branch is unit-tested locally). This module holds
 the ``purchase_receipt`` leg and the rules the other purchase legs share; ``purchase_invoice_flow`` holds the invoice
 leg, ``supplier_payment_flow`` the payment, ``purchase_return_flow`` the return pair, and ``purchase_posting`` routes
-a work item to its leg. Every purchase kind stays held back from the heartbeat until Backend-Core emits them.
+a work item to its leg. The heartbeat advertises every purchase kind (connector-health 1.4.0-draft, RT-1691).
 
 What the receipt leg guarantees (plan Confluence page 105381890, sections 3 and 6):
 

@@ -262,16 +262,10 @@ class TestReceiveParse:
 class TestHeartbeatAdvertisement:
 	def test_the_heartbeat_advertises_the_transfer_kinds_too(self):
 		# RT-1519: connector-health 1.3.0-draft lists both kinds, so Backend-Core may emit them.
-		assert advertised_work_item_kinds() == (
-			"inventory_count",
-			"reversal",
-			"sale_post",
-			"transfer_dispatch",
-			"transfer_receive",
-		)
+		assert {"transfer_dispatch", "transfer_receive"} <= set(advertised_work_item_kinds())
 
-	def test_the_advertised_kinds_are_the_accepted_kinds_less_the_held_back_purchase_kinds(self):
-		# RT-1692: the purchase kinds parse but are held back until this Connector posts them.
+	def test_the_advertised_kinds_are_the_accepted_kinds_less_any_held_back(self):
+		# RT-1692 held the purchase kinds back until this Connector posted them; nothing is held back now.
 		from retail_tower_erpnext_connector.connector.health.heartbeat import HELD_BACK_KINDS
 
 		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS

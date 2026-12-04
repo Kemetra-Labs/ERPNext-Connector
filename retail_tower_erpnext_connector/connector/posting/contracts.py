@@ -42,8 +42,8 @@ WORK_ITEM_KINDS: frozenset[str] = frozenset(
 		"inventory_count",
 		"transfer_dispatch",
 		"transfer_receive",
-		# RT-1692 (posting feed 1.19.0-draft). Accepted on the wire, but not advertised in the heartbeat until
-		# this Connector posts all four (connector.health.heartbeat.HELD_BACK_KINDS).
+		# RT-1692 (posting feed 1.19.0-draft), posted since RT-1692 and advertised in the heartbeat since
+		# connector-health 1.4.0-draft (RT-1691).
 		"purchase_receipt",
 		"purchase_invoice",
 		"supplier_payment",

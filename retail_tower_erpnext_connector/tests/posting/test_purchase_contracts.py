@@ -5,8 +5,8 @@
 
 Every body is strict (an unknown key is refused), exclusive to its kind, and carries the RT-1690 rules the
 Connector enforces before it posts: an invoice's basis decides receipts versus warehouse, a payment's allocations
-sum exactly to its amount and only a cash payment names a store. The four kinds are accepted but held back from
-the heartbeat until this Connector posts them.
+sum exactly to its amount and only a cash payment names a store. The four kinds are accepted, posted, and
+advertised in the heartbeat (connector-health 1.4.0-draft, RT-1691).
 """
 
 from __future__ import annotations
@@ -313,11 +313,12 @@ class TestKindsAndHeartbeat:
 			"purchase_return",
 		} <= c.WORK_ITEM_KINDS
 
-	def test_they_are_held_back_from_the_heartbeat_until_they_post(self):
-		assert HELD_BACK_KINDS == {
+	def test_the_heartbeat_advertises_them_now_that_they_post(self):
+		# RT-1691: connector-health 1.4.0-draft lists the purchase kinds, and this build posts all four.
+		assert HELD_BACK_KINDS == frozenset()
+		assert {
 			"purchase_receipt",
 			"purchase_invoice",
 			"supplier_payment",
 			"purchase_return",
-		}
-		assert not HELD_BACK_KINDS & set(advertised_work_item_kinds())
+		} <= set(advertised_work_item_kinds())
