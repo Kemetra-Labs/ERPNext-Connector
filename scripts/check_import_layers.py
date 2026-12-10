@@ -47,7 +47,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
 	# The package root (``retail_tower_erpnext_connector/__init__.py``): version string only.
 	ROOT_LAYER: ("",),
 	# Shared modules every feature uses: HTTP transport, auth circuit, credential slots, tick state,
-	# request ids, text helpers, DocType index schema and Sentry. They sit below the feature packages.
+	# request ids, text helpers, DocType index schema, Sentry and the tick capacity summary. They sit
+	# below the feature packages.
 	"foundation": (
 		"=connector",
 		"connector.auth_circuit",
@@ -61,6 +62,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
 		"connector.scheduling",
 		"connector.schema",
 		"connector.text",
+		"connector.tick_summary",
 	),
 	"posting": ("connector.posting",),
 	"bin_view": ("connector.bin_view",),

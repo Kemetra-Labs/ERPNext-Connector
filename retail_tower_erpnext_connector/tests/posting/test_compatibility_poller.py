@@ -94,7 +94,15 @@ def _wire(monkeypatch, poller, *, profile_ok):
 
 	def _page(*args, **kwargs):
 		calls["pages"] += 1
-		return types.SimpleNamespace(degraded=False, degraded_message=None, cursor="c1", next_page_token=None)
+		return types.SimpleNamespace(
+			posted_count=0,
+			rejected_refs=(),
+			ack_failed_refs=(),
+			degraded=False,
+			degraded_message=None,
+			cursor="c1",
+			next_page_token=None,
+		)
 
 	monkeypatch.setattr(poller, "_build_posting_path", _build)
 	monkeypatch.setattr(poller.worker, "process_page", _page)

@@ -768,7 +768,7 @@ def test_tick_time_budget_stops_slow_calls_before_the_cron_timeout(frappe_stub):
 	assert all(start + 30 <= 240 for start in dp2.call_starts)
 	assert _refs(dp2.posts) == [_ref(i) for i in range(4)]
 	assert frappe_stub.cache_obj.values["rt_bin_view_cursor"] == _ref(3)
-	assert len(_events(frappe_stub, "bin_view.poll.budget_exhausted")) == 1
+	assert len(_events(frappe_stub, "bin_view.poll.budget_exhausted.time")) == 1
 
 
 def test_a_crash_mid_page_keeps_completed_outcomes_and_never_double_counts(frappe_stub):
@@ -917,3 +917,45 @@ def test_a_paged_retry_job_is_told_it_is_a_retry(frappe_stub):
 	_tick(frappe_stub, _FeedDp2([_wire(_ref(7))]), _Reader(3), run_jobs=False)
 	(first,) = [job for job in frappe_stub.jobs if job["job_id"] == f"rt_bin_view_paged::{_ref(7)}"]
 	assert first["retried"] is False
+
+
+# --- RT-1771 (PERF-CN-01): one capacity line per */5 tick --------------------------------------------
+
+
+def test_every_tick_emits_one_capacity_line_with_its_stop_reason(frappe_stub):
+	clock = {"t": 0.0}
+	dp2 = _FeedDp2(_v1_wires(12), clock=clock, seconds_per_call=50)
+	poller = _poller(frappe_stub, dp2, _Reader(3))
+	poller._monotonic = lambda: clock["t"]
+	poller.run_bin_view_poll()
+	((level, rec),) = _events(frappe_stub, "bin_view.poll.capacity")
+	assert level == "error"
+	assert rec["stopped_by"] == "budget_time" and rec["pages"] == 1 and rec["items"] == 12
+	assert rec["outcome_inline_attempt"] == 4
+	assert rec["max_page_s"] == 250.0 and rec["elapsed_s"] == 250.0  # the budget's clock
+	((level, _),) = _events(frappe_stub, "bin_view.poll.budget_exhausted.time")
+	assert level == "error"
+
+
+def test_the_attempt_cap_has_its_own_event_name(frappe_stub):
+	dp2 = _FeedDp2(_v1_wires(12))
+	_tick(frappe_stub, dp2, _Reader(3))
+	assert _events(frappe_stub, "bin_view.poll.budget_exhausted.attempts")
+	((_, rec),) = _events(frappe_stub, "bin_view.poll.capacity")
+	assert rec["stopped_by"] == "budget_attempts"
+
+
+def test_a_caught_up_tick_and_a_skipped_tick_each_emit_one_line(frappe_stub):
+	_tick(frappe_stub, _FeedDp2([]), _Reader(3))
+	((_, rec),) = _events(frappe_stub, "bin_view.poll.capacity")
+	assert rec["stopped_by"] == "caught_up" and rec["items"] == 0
+
+	poller = _poller(frappe_stub, _FeedDp2([]), _Reader(3))
+
+	def _boom(_rid):
+		raise RuntimeError("dp2_token=sk-live-123 missing")
+
+	poller._build_bin_view_path = _boom
+	poller.run_bin_view_poll()
+	last = _events(frappe_stub, "bin_view.poll.capacity")[-1][1]
+	assert last["stopped_by"] == "skipped" and "sk-live" not in repr(last)

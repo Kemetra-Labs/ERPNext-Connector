@@ -74,6 +74,7 @@ from .. import feed_state
 from ..observability.sentry_client import report_unhandled
 from ..request_id import new_request_id
 from ..text import scrub
+from ..tick_summary import TickSummary, queue_wait_seconds, rq_enqueued_at
 from . import worker
 from .contracts import BinViewRequest
 from .retry import ABANDONED, RetrySet
@@ -135,21 +136,32 @@ class _TickBudget:
 		self._attempts = MAX_INLINE_ATTEMPTS_PER_TICK
 		self._clock = AttemptDeadline(_TICK_BUDGET_S, monotonic=_monotonic)
 		self.exhausted = False
+		# RT-1771: which limit ran out first (``attempts`` or ``time``), for a distinct event name.
+		self.exhausted_by: str | None = None
 
 	def can_call(self) -> bool:
 		"""Time check only: pulls (and paged hand-offs) continue after the attempt count is spent."""
 		allowed = self._clock.allows_call()
-		self.exhausted = self.exhausted or not allowed
+		if not allowed:
+			self._exhaust("time")
 		return allowed
 
 	def take_attempt(self) -> bool:
 		if self._attempts <= 0:
-			self.exhausted = True
+			self._exhaust("attempts")
 			return False
 		if not self.can_call():
 			return False
 		self._attempts -= 1
 		return True
+
+	@property
+	def attempts_used(self) -> int:
+		return MAX_INLINE_ATTEMPTS_PER_TICK - self._attempts
+
+	def _exhaust(self, cause: str) -> None:
+		self.exhausted = True
+		self.exhausted_by = self.exhausted_by or cause
 
 
 @dataclass(frozen=True)
@@ -169,7 +181,9 @@ class _Tick:
 	retries: RetrySet
 	budget: _TickBudget
 	attempted: set
+	summary: TickSummary
 	blocked_on_full_set: bool = False
+	handed_off: int = 0
 
 
 def run_bin_view_poll() -> None:
@@ -182,18 +196,35 @@ def run_bin_view_poll() -> None:
 
 
 def _run_bin_view_tick(request_id: str) -> None:
+	# RT-1771 (PERF-CN-01) — one capacity line per tick, on every exit (skip, stop, raise).
+	summary = TickSummary("bin_view.poll.capacity", request_id, monotonic=lambda: _monotonic())
+	summary.queue_wait_s = queue_wait_seconds(rq_enqueued_at(), time.time())
+	try:
+		with summary.exit_reason():
+			_bin_view_tick(request_id, summary)
+	finally:
+		summary.emit(frappe.logger(_LOGGER))
+
+
+def _bin_view_tick(request_id: str, summary: TickSummary) -> None:
 	try:
 		client, reader, clock = _build_bin_view_path(request_id)
 	except Exception as exc:  # config/auth not ready — log + skip the tick (no partial work).
+		summary.stop("skipped")
 		frappe.logger(_LOGGER).warning({"event": "bin_view.poll.skipped", "reason": scrub(str(exc))})
 		return
 
 	retries = RetrySet(_load_retry_state())
 	_fold_job_outcomes(retries)
 	_save_retry_state(retries)
-	tick = _Tick(_Io(client, reader, clock), retries, _TickBudget(), set())
-	_drain_retries(tick)
-	_drain_feed(tick)
+	tick = _Tick(_Io(client, reader, clock), retries, _TickBudget(), set(), summary)
+	try:
+		_drain_retries(tick)
+		_drain_feed(tick)
+	finally:
+		summary.count("inline_attempt", tick.budget.attempts_used)
+		summary.count("handed_off", tick.handed_off)
+		summary.count("retries_held", len(retries))
 	if tick.blocked_on_full_set:
 		# The feed stopped before a new request: no slot to track it. Held requests free slots
 		# as they resolve or reach the abandon bound, so this always clears.
@@ -201,7 +232,13 @@ def _run_bin_view_tick(request_id: str) -> None:
 			{"event": "bin_view.poll.retry_set_full", "retries_held": len(retries)}
 		)
 	if tick.budget.exhausted:
-		frappe.logger(_LOGGER).info({"event": "bin_view.poll.budget_exhausted", "retries_held": len(retries)})
+		# RT-1771: a distinct name per limit, at ERROR so the lab keeps it (INFO is dropped there).
+		frappe.logger(_LOGGER).error(
+			{
+				"event": f"bin_view.poll.budget_exhausted.{tick.budget.exhausted_by}",
+				"retries_held": len(retries),
+			}
+		)
 
 
 def _drain_retries(tick: _Tick) -> None:
@@ -210,6 +247,7 @@ def _drain_retries(tick: _Tick) -> None:
 		if request.item_window.is_paged:
 			tick.attempted.add(request.request_ref)
 			_hand_off(request, tick.retries)
+			tick.handed_off += 1
 		elif tick.budget.take_attempt():
 			tick.attempted.add(request.request_ref)
 			_retry_inline(tick, request)
@@ -224,16 +262,26 @@ def _drain_feed(tick: _Tick) -> None:
 	the (already saved) retry set, handed off, or held by the retry set already.
 	"""
 	since: str | None = _load_cursor()
+	summary = tick.summary
+	summary.stop("page_cap")  # replaced below unless the loop runs out of pages
 	for _ in range(_MAX_PAGES_PER_TICK):
 		if not tick.budget.can_call():
+			summary.stop(f"budget_{tick.budget.exhausted_by}")
 			return
+		page_started = _monotonic()
 		page = tick.io.client.pull_requests(since=since)
-		if not _process_page(tick, page):
-			return  # out of budget mid-page — the rest of the page waits for the next tick
+		finished = _process_page(tick, page)
+		summary.page(_monotonic() - page_started, items=len(page.items))
+		if not finished:
+			# Out of budget (or no retry-set slot) mid-page — the rest of the page waits for the next tick.
+			stop = "retry_set_full" if tick.blocked_on_full_set else f"budget_{tick.budget.exhausted_by}"
+			summary.stop(stop)
+			return
 		_save_retry_state(tick.retries)
 		_save_cursor(page.cursor)
 		since = page.cursor
 		if page.next_page_token is None:
+			summary.stop("caught_up")
 			return  # caught up — no more wanted reads
 
 
@@ -263,6 +311,7 @@ def _handle_feed_request(tick: _Tick, request) -> bool:
 	if request.item_window.is_paged:
 		tick.attempted.add(ref)
 		_hand_off(request, tick.retries)
+		tick.handed_off += 1
 		return True
 	if not tick.budget.take_attempt():
 		return False

@@ -20,7 +20,6 @@ Connector Settings + the signed decisions; the exact wiring is finalised at benc
 from __future__ import annotations
 
 import time
-from datetime import UTC
 
 import frappe
 
@@ -28,6 +27,7 @@ from ..observability.sentry_client import report_unhandled
 from ..request_id import new_request_id
 from ..scheduling import ensure_posting_poll_logged
 from ..text import scrub
+from ..tick_summary import TickSummary, queue_wait_seconds, rq_enqueued_at
 from . import worker
 from .frappe_store import FrappePostingLogStore
 from .tick_budget import TickBudget
@@ -70,14 +70,27 @@ def _keep_poll_logged() -> None:
 
 
 def _run_posting_tick(request_id: str) -> None:
+	# RT-1771 (PERF-CN-01) — one capacity line per tick, on every exit (no-op, skip, stop, raise).
+	summary = TickSummary("posting.poll.capacity", request_id, monotonic=_monotonic)
+	try:
+		with summary.exit_reason():
+			_posting_tick(request_id, summary)
+	finally:
+		summary.emit(frappe.logger(_LOGGER))
+
+
+def _posting_tick(request_id: str, summary: TickSummary) -> None:
 	# RT-58 — never post without the Gate G5 exactly-once indexes (RT-54: a fresh install lacked
 	# them and a crash-window replay duplicated the SI and its stock movement). Skip the tick:
 	# sales stay pending in DP2 — nothing is rejected, lost or duplicated.
 	from ..schema import index_present
 	from .index_guard import evaluate
 
+	enqueued_at = _job_enqueued_at()
+	summary.queue_wait_s = queue_wait_seconds(enqueued_at, _now())
 	guard = evaluate(index_present)
 	if not guard.ok:
+		summary.stop("guard_missing_index")
 		frappe.logger(_LOGGER).error(
 			{
 				"event": "posting.guard.missing_index",
@@ -87,10 +100,13 @@ def _run_posting_tick(request_id: str) -> None:
 		)
 		return
 
-	path = _ready_posting_path(request_id)
+	path = _ready_posting_path(request_id, summary)
 	if path is None:
 		return
 	client, post_valid = path
+
+	def counted_post_valid(work_item) -> None:
+		summary.count(post_valid(work_item))
 
 	ack_client = client  # the same 012 client acks invalid items (re-P2b)
 	since: str | None = _load_cursor()
@@ -100,10 +116,13 @@ def _run_posting_tick(request_id: str) -> None:
 	# Wall-clock for the deadline (it must match RQ's enqueue time); the monotonic clock for durations,
 	# so a clock step cannot make a page look negative or very long.
 	run_started_mono = _monotonic()
-	budget = TickBudget(enqueued_at=_job_enqueued_at(), started_at=_now())
+	budget = TickBudget(enqueued_at=enqueued_at, started_at=_now())
+	summary.stop("page_cap")  # replaced below unless the loop runs out of pages
 	while pages < _MAX_PAGES_PER_TICK:
 		page_started_mono = _monotonic()
-		result = worker.process_page(client, ack_client, since=since, post_valid=post_valid)
+		result = worker.process_page(client, ack_client, since=since, post_valid=counted_post_valid)
+		page_seconds = _monotonic() - page_started_mono
+		_record_page(summary, result, page_seconds)
 		# A degraded page is an ALERT, not a retry: every item on it already reached a terminal
 		# outcome (posted or acked-rejected), so we ALWAYS advance the cursor — re-pulling would be
 		# the forbidden page-level retry of already-acked items (re-P2b). The breach is surfaced as
@@ -116,13 +135,15 @@ def _run_posting_tick(request_id: str) -> None:
 		_save_cursor(result.cursor)  # advance regardless of degraded — all items are terminal
 		since = result.cursor
 		if result.next_page_token is None:
+			summary.stop("caught_up")
 			break  # caught up — no more pending pages
 		# More is pending. Start another page only if one as long as the last would end before the next
 		# tick; otherwise stop here. The cursor is already saved, so the next tick resumes after this
 		# page: nothing is re-pulled, retried or skipped (the same exit as the page cap).
-		page_seconds = _monotonic() - page_started_mono
 		if not budget.allows_another_page(now=_now(), last_page_seconds=page_seconds):
-			frappe.logger(_LOGGER).info(
+			summary.stop("budget")
+			# RT-1771: ERROR so the lab keeps it (INFO is dropped outside the dev server).
+			frappe.logger(_LOGGER).error(
 				{
 					"event": "posting.poll.budget_stop",
 					"pages": pages,
@@ -130,6 +151,16 @@ def _run_posting_tick(request_id: str) -> None:
 				}
 			)
 			break
+
+
+def _record_page(summary: TickSummary, result, page_seconds: float) -> None:
+	"""Add one page's sizes to the tick summary (valid items are counted by their own outcome)."""
+	rejected = len(result.rejected_refs)
+	ack_failed = len(result.ack_failed_refs)
+	summary.page(page_seconds, items=result.posted_count + rejected + ack_failed)
+	summary.count("feed_invalid_rejected", rejected)
+	summary.count("ack_rejected", ack_failed)
+	summary.count("degraded_page", 1 if result.degraded else 0)
 
 
 def _now() -> float:
@@ -146,21 +177,10 @@ def _job_enqueued_at() -> float | None:
 	Measured from the enqueue, not the start: a queue wait behind other scheduled jobs is part of what
 	pushed a run past the next tick (RT-1383). Best effort — the budget then falls back to the start time.
 	"""
-	try:
-		from rq import get_current_job
-
-		job = get_current_job()
-		enqueued = getattr(job, "enqueued_at", None)
-		if enqueued is None:
-			return None
-		if enqueued.tzinfo is None:  # RQ stores naive UTC
-			enqueued = enqueued.replace(tzinfo=UTC)
-		return enqueued.timestamp()
-	except Exception:
-		return None
+	return rq_enqueued_at()
 
 
-def _ready_posting_path(correlation_id: str):
+def _ready_posting_path(correlation_id: str, summary: TickSummary):
 	"""The bound posting path, or ``None`` when this tick must not pull (nothing is lost either way).
 
 	``None`` when the configuration is not ready (``posting.poll.skipped``) or when the RT-379
@@ -171,14 +191,22 @@ def _ready_posting_path(correlation_id: str):
 	try:
 		client, post_valid, preflight = _build_posting_path(correlation_id)
 	except Exception as exc:  # config/auth not ready — log and skip this tick (no partial work).
+		summary.stop("skipped")
 		frappe.logger(_LOGGER).warning({"event": "posting.poll.skipped", "reason": scrub(str(exc))})
 		return None
+	preflight_started = _monotonic()
 	try:
 		ready = preflight()
 	except Exception as exc:  # RT-379: a profile error never lets the tick pull.
+		summary.stop("compatibility_failed")
 		frappe.logger(_LOGGER).error({"event": "compatibility.failed", "detail": scrub(str(exc))})
 		return None
-	return (client, post_valid) if ready else None
+	finally:
+		summary.preflight_s = _monotonic() - preflight_started
+	if not ready:
+		summary.stop("incompatible")
+		return None
+	return client, post_valid
 
 
 def _build_posting_path(correlation_id: str):
@@ -229,8 +257,8 @@ def _build_posting_path(correlation_id: str):
 	customers = StoreCustomerMap(customer)  # F-009
 	tenders = TenderModeMap(tender_modes)  # RT-78
 
-	def post_valid(work_item) -> None:
-		post_work_item(
+	def post_valid(work_item) -> str:
+		return post_work_item(
 			work_item,
 			client=client,
 			store=store,

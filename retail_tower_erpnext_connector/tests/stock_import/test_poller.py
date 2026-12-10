@@ -379,14 +379,14 @@ def test_report_count_budget_leaves_the_rest_for_the_next_tick(frappe_stub):
 	poller.run_stock_import_poll()
 	assert len(backend.posts) == poller.MAX_REPORTS_PER_TICK
 	assert _cursor(poller) == _wire(refs[poller.MAX_REPORTS_PER_TICK - 1])["itemCursor"]
-	assert _events(frappe_stub, "stock_import.poll.budget_exhausted")
+	assert _events(frappe_stub, "stock_import.poll.budget_exhausted.reports")
 
 
 def test_time_budget_stops_before_a_call(frappe_stub):
 	backend = _Backend([_page(_REF)])
 	poller = _poller(frappe_stub, backend)
 	ticks = iter([0, 0, 1000, 1000, 1000])
-	poller._monotonic = lambda: next(ticks)
+	poller._monotonic = lambda: next(ticks, 1000)  # RT-1771: the capacity line reads this clock too
 	poller.run_stock_import_poll()
 	assert backend.posts == []
 
@@ -564,3 +564,59 @@ def test_reconciliation_items_read_quantity_fields_only_and_keep_a_blank_qty(fra
 	}
 	assert out["sri-1"] == glue.RawReconciliationItem(qty=7.0, current_qty=12.0)
 	assert out["sri-2"] == glue.RawReconciliationItem(qty=None, current_qty=0.0)  # a blank qty is not 0
+
+
+# --- RT-1771 (PERF-CN-01): one capacity line per */5 tick --------------------------------------------
+
+
+def _capacity(fake):
+	return _events(fake, "stock_import.poll.capacity")
+
+
+def test_a_disabled_tick_still_emits_one_capacity_line(frappe_stub):
+	_poller(frappe_stub, _Backend(), enabled=False).run_stock_import_poll()
+	((level, rec),) = _capacity(frappe_stub)
+	assert level == "error" and rec["stopped_by"] == "disabled" and rec["pages"] == 0
+
+
+def test_a_caught_up_tick_reports_its_pages_and_items(frappe_stub):
+	backend = _Backend([_page(_REF, _REF_2, cursor="c-9")])
+	_poller(frappe_stub, backend).run_stock_import_poll()
+	((_, rec),) = _capacity(frappe_stub)
+	assert rec["stopped_by"] == "caught_up" and rec["pages"] == 1 and rec["items"] == 2
+	assert rec["outcome_report_attempted"] == 2
+
+
+def test_the_report_cap_stop_has_its_own_event_and_stop_reason(frappe_stub):
+	refs = [f"{i:02d}111111-1111-4111-8111-111111111111" for i in range(12)]
+	_poller(frappe_stub, _Backend([_page(*refs, cursor="c-end")])).run_stock_import_poll()
+	((level, _),) = _events(frappe_stub, "stock_import.poll.budget_exhausted.reports")
+	assert level == "error"
+	((_, rec),) = _capacity(frappe_stub)
+	assert rec["stopped_by"] == "budget_reports"
+
+
+def test_a_skipped_tick_line_carries_no_secret(frappe_stub):
+	poller = _poller(frappe_stub, _Backend())
+
+	def _boom(_rid):
+		raise ValueError("dp2_token=sk-live-123 Bearer abc.def")
+
+	poller._build = _boom
+	poller.run_stock_import_poll()
+	((_, rec),) = _capacity(frappe_stub)
+	assert rec["stopped_by"] == "skipped" and "sk-live" not in repr(rec) and "abc.def" not in repr(rec)
+
+
+def test_an_open_auth_circuit_ends_quietly_with_its_own_stop_reason(frappe_stub):
+	from retail_tower_erpnext_connector.connector.auth_circuit import AuthCircuitOpen
+
+	poller = _poller(frappe_stub, _Backend())
+
+	def _pull(**_kw):
+		raise AuthCircuitOpen(30)
+
+	poller._build = lambda rid: (types.SimpleNamespace(pull_requests=_pull), _Source(), _Clock())
+	poller.run_stock_import_poll()  # RT-1429: held back, not a failure
+	((_, rec),) = _capacity(frappe_stub)
+	assert rec["stopped_by"] == "auth_circuit_open" and rec["pages"] == 0

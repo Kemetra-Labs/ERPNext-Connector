@@ -186,7 +186,9 @@ def test_posting_poller_scrubs_the_skip_reason_without_a_limit(stub):
 	poller = importlib.import_module(_POSTING_POLLER)
 	stub.frappe.get_doc_error = RuntimeError(_MESSAGE)
 
-	assert poller._ready_posting_path("rid-1") is None
+	from retail_tower_erpnext_connector.connector.tick_summary import TickSummary
+
+	assert poller._ready_posting_path("rid-1", TickSummary("posting.poll.capacity", "rid-1")) is None
 	assert _records(stub.frappe, "posting.poll.skipped") == [
 		("warning", {"event": "posting.poll.skipped", "reason": _SCRUBBED})
 	]

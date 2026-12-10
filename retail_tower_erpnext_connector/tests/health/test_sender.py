@@ -382,7 +382,13 @@ class TestPostingUnaffected:
 			lambda *a, **k: (
 				pages.append(1)
 				or types.SimpleNamespace(
-					degraded=False, degraded_message=None, cursor="c1", next_page_token=None
+					posted_count=0,
+					rejected_refs=(),
+					ack_failed_refs=(),
+					degraded=False,
+					degraded_message=None,
+					cursor="c1",
+					next_page_token=None,
 				)
 			),
 		)

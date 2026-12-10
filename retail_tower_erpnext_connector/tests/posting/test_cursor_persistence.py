@@ -63,7 +63,7 @@ def poller(monkeypatch):
 	module = importlib.import_module(_POLLER)
 	index_guard = importlib.import_module(f"{_PKG}.index_guard")
 	monkeypatch.setattr(index_guard, "evaluate", lambda probe: index_guard.GuardResult(ok=True, missing=()))
-	monkeypatch.setattr(module, "_ready_posting_path", lambda _rid: (object(), lambda item: None))
+	monkeypatch.setattr(module, "_ready_posting_path", lambda _rid, _summary: (object(), lambda item: None))
 	module.frappe_stub = fake
 	yield module
 	for namespace, name, value in saved:
@@ -81,7 +81,13 @@ def _feed(monkeypatch, poller, cursors):
 		pulls.append(since)
 		cursor = pending.pop(0) if pending else since
 		return types.SimpleNamespace(
-			degraded=False, degraded_message=None, cursor=cursor, next_page_token=None
+			posted_count=0,
+			rejected_refs=(),
+			ack_failed_refs=(),
+			degraded=False,
+			degraded_message=None,
+			cursor=cursor,
+			next_page_token=None,
 		)
 
 	monkeypatch.setattr(poller.worker, "process_page", _page)

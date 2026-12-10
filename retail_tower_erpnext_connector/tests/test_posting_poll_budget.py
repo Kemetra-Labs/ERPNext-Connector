@@ -122,6 +122,9 @@ def poller_env(monkeypatch):
 				next_page_token="t" if more else None,
 				degraded=False,
 				degraded_message=None,
+				posted_count=0,
+				rejected_refs=(),
+				ack_failed_refs=(),
 			)
 
 		monkeypatch.setattr(poller.worker, "process_page", process_page)  # worker is shared: restored
@@ -129,7 +132,8 @@ def poller_env(monkeypatch):
 		poller._monotonic = clock  # one fake clock drives both; a wall-clock step is tested separately
 		env.real_job_enqueued_at = poller._job_enqueued_at
 		poller._job_enqueued_at = lambda: enqueued_at
-		poller._ready_posting_path = lambda rid: (object(), lambda item: None)
+		env.real_ready_posting_path = poller._ready_posting_path
+		poller._ready_posting_path = lambda rid, summary: (object(), lambda item: None)
 		poller._load_cursor = lambda: None
 		poller._save_cursor = env.saved_cursors.append
 		# The tick's G5 guard (its own tests cover it) is stubbed green: this file is about the loop.
@@ -235,7 +239,13 @@ class TestPollerLoop:
 			mono.now += 40.0
 			wall.now += 40.0 - 30.0  # the wall clock was stepped back 30 s meanwhile
 			return types.SimpleNamespace(
-				cursor="c", next_page_token="t", degraded=False, degraded_message=None
+				posted_count=0,
+				rejected_refs=(),
+				ack_failed_refs=(),
+				cursor="c",
+				next_page_token="t",
+				degraded=False,
+				degraded_message=None,
 			)
 
 		env.poller.worker.process_page = (
@@ -291,3 +301,147 @@ class TestScheduleModel:
 		starts = [s for s, _ in runs]
 		assert all(b - a == 60.0 for a, b in pairwise(starts)), runs
 		assert all(nxt_start >= end for (_, end), (nxt_start, _) in pairwise(runs))
+
+
+# --- RT-1771 (PERF-CN-01): one capacity line per tick, at a level the lab keeps -----------------------
+
+_SECRET = "dp2_token=sk-live-9f8e7d Bearer eyJhbGciOi.secret-part"
+_ALLOWED_TEXT = {"event", "request_id", "stopped_by"}
+
+
+def _capacity(env):
+	return [(level, r) for level, r in env.log.records if r.get("event") == "posting.poll.capacity"]
+
+
+def _assert_clean(record):
+	"""Numbers, None, the request id and closed-set words only: no free text can ride on the line."""
+	for key, value in record.items():
+		if key in _ALLOWED_TEXT:
+			assert isinstance(value, str)
+		else:
+			assert value is None or (isinstance(value, int | float) and not isinstance(value, bool)), key
+
+
+class TestCapacitySummary:
+	def test_a_no_op_tick_emits_exactly_one_line_at_error(self, poller_env):
+		env = poller_env(enqueued_at=7.0, start=10.0, page_seconds=0.5, pages_available=1)
+		env.poller._run_posting_tick("rid-1")
+		((level, rec),) = _capacity(env)
+		assert level == "error"  # Frappe drops INFO and WARNING outside the dev server
+		assert rec["stopped_by"] == "caught_up"
+		assert rec["pages"] == 1 and rec["items"] == 0
+		assert rec["queue_wait_s"] == 3.0 and rec["max_page_s"] == 0.5
+		assert rec["request_id"] == "rid-1"
+		_assert_clean(rec)
+
+	def test_the_budget_stop_is_a_distinct_event_the_lab_keeps_and_the_summary_says_why(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=13.0, page_seconds=22.0, pages_available=20)
+		env.poller._run_posting_tick("rid")
+		stops = [(lvl, r) for lvl, r in env.log.records if r.get("event") == "posting.poll.budget_stop"]
+		assert [lvl for lvl, _ in stops] == ["error"]
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "budget" and rec["pages"] == 1 and rec["max_page_s"] == 22.0
+
+	def test_the_page_cap_is_its_own_stop_reason(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=0.01, pages_available=1000)
+		env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "page_cap" and rec["pages"] == env.poller._MAX_PAGES_PER_TICK
+
+	def test_outcomes_are_counted_per_kind(self, poller_env):
+		env = poller_env(enqueued_at=None, start=0.0, page_seconds=1.0, pages_available=1)
+		outcomes = iter(["posted", "posted", "failed_transient"])
+		env.poller._ready_posting_path = lambda rid, summary: (object(), lambda item: next(outcomes))
+
+		def process_page(client, ack_client, *, since, post_valid):
+			for _ in range(3):
+				post_valid(object())
+			return types.SimpleNamespace(
+				cursor="c1",
+				next_page_token=None,
+				degraded=True,
+				degraded_message="x",
+				posted_count=3,
+				rejected_refs=("bad-1",),
+				ack_failed_refs=(),
+			)
+
+		env.poller.worker.process_page = process_page
+		env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["items"] == 4 and rec["queue_wait_s"] is None
+		assert rec["outcome_posted"] == 2 and rec["outcome_failed_transient"] == 1
+		assert rec["outcome_feed_invalid_rejected"] == 1 and rec["outcome_degraded_page"] == 1
+		_assert_clean(rec)
+
+	def test_a_missing_index_tick_still_emits_one_line(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=1.0, pages_available=1)
+		sys.modules[_GUARD] = types.SimpleNamespace(
+			evaluate=lambda f: types.SimpleNamespace(ok=False, missing=("idx",), error="missing")
+		)
+		env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "guard_missing_index" and rec["pages"] == 0
+
+	def test_a_skipped_tick_emits_one_line_that_carries_no_secret(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=1.0, pages_available=1)
+		env.poller._ready_posting_path = env.real_ready_posting_path
+
+		def _boom(_rid):
+			raise RuntimeError(_SECRET)
+
+		env.poller._build_posting_path = _boom
+		env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "skipped" and rec["pages"] == 0
+		assert "sk-live" not in repr(rec) and "eyJ" not in repr(rec)
+		_assert_clean(rec)
+
+	def test_the_preflight_time_and_an_incompatible_site_are_reported(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=1.0, pages_available=1)
+		env.poller._ready_posting_path = env.real_ready_posting_path
+
+		def _preflight():
+			env.clock.now += 2.5
+			return False
+
+		env.poller._build_posting_path = lambda _rid: (object(), lambda item: None, _preflight)
+		env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "incompatible" and rec["preflight_s"] == 2.5
+
+	def test_a_tick_that_raises_still_emits_one_line_and_re_raises(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=1.0, pages_available=1)
+
+		def process_page(*a, **k):
+			raise RuntimeError(_SECRET)
+
+		env.poller.worker.process_page = process_page
+		with pytest.raises(RuntimeError):
+			env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "error" and "sk-live" not in repr(rec)
+
+	def test_a_failing_logger_never_hides_the_tick(self, poller_env):
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=1.0, pages_available=1)
+
+		def _broken(record):
+			raise OSError("disk full")
+
+		env.log.error = _broken
+		env.poller._run_posting_tick("rid")  # does not raise
+		assert env.saved_cursors == ["c1"]
+
+	def test_an_open_auth_circuit_is_not_counted_as_an_error(self, poller_env):
+		from retail_tower_erpnext_connector.connector.auth_circuit import AuthCircuitOpen
+
+		env = poller_env(enqueued_at=0.0, start=0.0, page_seconds=1.0, pages_available=1)
+
+		def process_page(*a, **k):
+			raise AuthCircuitOpen(30)
+
+		env.poller.worker.process_page = process_page
+		with pytest.raises(AuthCircuitOpen):  # run_posting_poll's report_unhandled ends it quietly
+			env.poller._run_posting_tick("rid")
+		((_, rec),) = _capacity(env)
+		assert rec["stopped_by"] == "auth_circuit_open" and rec["pages"] == 0

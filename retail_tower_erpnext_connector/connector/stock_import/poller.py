@@ -62,6 +62,7 @@ import frappe
 from ..observability.sentry_client import capture_tick_error, report_unhandled
 from ..request_id import new_request_id
 from ..text import scrub
+from ..tick_summary import TickSummary, queue_wait_seconds, rq_enqueued_at
 from .reader import read_report
 from .transport import ReportConflict, ReportNotFound, ReportRejected, SnapshotRequired, StockImportClient
 
@@ -81,15 +82,26 @@ class _Budget:
 		self._start = _monotonic()
 		self._reports = MAX_REPORTS_PER_TICK
 		self.exhausted = False
+		# RT-1771: which limit ran out first (``reports`` or ``time``), for a distinct event name.
+		self.exhausted_by: str | None = None
 
 	def can_call(self) -> bool:
 		ok = _monotonic() - self._start + _CALL_TIMEOUT_S <= _TICK_BUDGET_S
-		self.exhausted = self.exhausted or not ok
+		if not ok:
+			self._exhaust("time")
 		return ok
+
+	@property
+	def reports_used(self) -> int:
+		return MAX_REPORTS_PER_TICK - self._reports
+
+	def _exhaust(self, cause: str) -> None:
+		self.exhausted = True
+		self.exhausted_by = self.exhausted_by or cause
 
 	def take_report(self) -> bool:
 		if self._reports <= 0:
-			self.exhausted = True
+			self._exhaust("reports")
 			return False
 		if not self.can_call():
 			return False
@@ -101,44 +113,67 @@ def run_stock_import_poll() -> None:
 	"""Scheduler entrypoint: resend a pending report, then pull, read and report."""
 	from .frappe_glue import enabled
 
-	if not enabled():
-		return
 	request_id = new_request_id()
-	with report_unhandled(job_name="stock_import_poll", request_id=request_id):
-		_run_tick(request_id)
+	# RT-1771 (PERF-CN-01) — one capacity line per tick, on every exit (even a disabled one).
+	summary = TickSummary("stock_import.poll.capacity", request_id, monotonic=lambda: _monotonic())
+	summary.queue_wait_s = queue_wait_seconds(rq_enqueued_at(), time.time())
+	try:
+		if not enabled():
+			summary.stop("disabled")
+			return
+		with report_unhandled(job_name="stock_import_poll", request_id=request_id), summary.exit_reason():
+			_run_tick(request_id, summary)
+	finally:
+		summary.emit(frappe.logger(_LOGGER))
 
 
-def _run_tick(request_id: str) -> None:
+def _run_tick(request_id: str, summary: TickSummary) -> None:
 	_STATE.request_id = request_id
 	log = frappe.logger(_LOGGER)
 	try:
 		client, source, clock = _build(request_id)
 	except Exception as exc:  # config/auth not ready: skip the tick, no partial work
+		summary.stop("skipped")
 		log.warning({"event": "stock_import.poll.skipped", "reason": scrub(str(exc))})
 		return
 	budget = _Budget()
-	if _flush_pending(client, budget):
-		_drain_feed(client, source, clock, budget)
+	try:
+		if _flush_pending(client, budget):
+			_drain_feed(client, source, clock, budget, summary)
+		else:
+			summary.stop(f"budget_{budget.exhausted_by}" if budget.exhausted else "pending_unsent")
+	finally:
+		summary.count("report_attempted", budget.reports_used)
 	if budget.exhausted:
-		log.info({"event": "stock_import.poll.budget_exhausted"})
+		# RT-1771: a distinct name per limit, at ERROR so the lab keeps it (INFO is dropped there).
+		log.error({"event": f"stock_import.poll.budget_exhausted.{budget.exhausted_by}"})
 
 
-def _drain_feed(client, source, clock, budget: _Budget) -> None:
+def _drain_feed(client, source, clock, budget: _Budget, summary: TickSummary) -> None:
 	"""Pull pages while the budget allows; the cursor only passes requests with a definite answer."""
 	handled: set[str] = set()
+	summary.stop("page_cap")  # replaced below unless the loop runs out of pages
 	for _ in range(_MAX_PAGES_PER_TICK):
 		if not budget.can_call():
+			summary.stop(f"budget_{budget.exhausted_by}")
 			return
+		page_started = _monotonic()
 		try:
 			page = client.pull_requests(since=_load_state().get("cursor"))
 		except SnapshotRequired:
+			summary.stop("snapshot_required")
 			frappe.logger(_LOGGER).warning({"event": "stock_import.feed.snapshot_required"})
 			_update_state(cursor=None)
 			return  # re-baseline from the start next tick
-		if not _process_page(client, source, clock, budget, page, handled):
-			return  # out of budget or a failure mid-page: the rest waits for the next tick
+		finished = _process_page(client, source, clock, budget, page, handled)
+		summary.page(_monotonic() - page_started, items=len(page.items) + len(page.invalid_items))
+		if not finished:
+			# Out of budget or a failure mid-page: the rest waits for the next tick.
+			summary.stop(f"budget_{budget.exhausted_by}" if budget.exhausted else "item_failed")
+			return
 		_update_state(cursor=page.cursor)
 		if page.next_page_token is None:
+			summary.stop("caught_up")
 			return
 
 
