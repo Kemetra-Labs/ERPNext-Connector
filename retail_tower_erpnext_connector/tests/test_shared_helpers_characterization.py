@@ -132,6 +132,11 @@ class _Requests(types.ModuleType):
 		self.next_get = _Resp(200, {"items": []})
 		self.next_post = _Resp()
 
+	def Session(self):  # RT-1772: the transport calls through one pooled session
+		return self
+
+	cookies = types.SimpleNamespace(set_policy=lambda policy: None)
+
 	def get(self, url, **kwargs):
 		self.calls.append(("GET", url, kwargs))
 		return self.next_get
@@ -265,7 +270,7 @@ def test_transport_get_sends_the_same_request(stub, site):
 			{
 				"params": {"limit": 50},
 				"headers": {"Authorization": "Bearer tok-1", "X-Request-Id": "rid-1"},
-				"timeout": 30,
+				"timeout": (5, 30),
 			},
 		)
 	]
@@ -290,7 +295,7 @@ def test_transport_post_sends_the_same_request_and_reads_the_status(stub, site):
 			{
 				"json": {"a": 1},
 				"headers": {"Authorization": "Bearer tok-1", "Idempotency-Key": "k-1"},
-				"timeout": 30,
+				"timeout": (5, 30),
 			},
 		)
 	]

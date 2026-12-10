@@ -130,6 +130,11 @@ class _Requests(types.ModuleType):
 		self.calls = []
 		self._status, self._body, self._error = status, body, error
 
+	def Session(self):  # RT-1772: the transport calls through one pooled session
+		return self
+
+	cookies = types.SimpleNamespace(set_policy=lambda policy: None)
+
 	def post(self, url, *, json, headers, timeout):
 		self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
 		if self._error is not None:
@@ -184,7 +189,7 @@ class TestBeat:
 		assert call["url"] == "https://dp2.example/api/connector/v1/erpnext/health/heartbeat"
 		assert call["headers"]["Authorization"] == "Bearer " + _TOKEN
 		assert _UUID.match(call["headers"]["X-Request-Id"])
-		assert call["timeout"] == 30
+		assert call["timeout"] == (5, 30)
 		body = call["json"]
 		assert set(body) <= _CONTRACT_KEYS
 		assert body["connectorVersion"] == retail_tower_erpnext_connector.__version__

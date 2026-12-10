@@ -6,7 +6,13 @@
 * :class:`HttpTransport` — the Protocol the 012 posting client, the 019 bin-view client and the
   heartbeat client call. Tests inject fakes that implement only what their client uses.
 * :class:`RequestsTransport` — the live implementation over the spec-003 connectorBearer
-  (``Authorization: Bearer``), 30 s timeout. GET raises for an HTTP error status; POST returns a
+  (``Authorization: Bearer``). RT-1772 (PERF-CN-02): one ``requests.Session`` per transport, so the
+  calls of one tick (feed pages, acks) reuse a pooled TCP+TLS connection instead of a handshake each,
+  and a ``(5, 30)`` timeout: 5 s to connect, 30 s to read. The session keeps no cookies, so every
+  request carries exactly the headers it did before. Accepted trade-off: if the server closes an idle
+  pooled connection at the moment it is reused, that one call fails with a connection error (the
+  adapter keeps requests' default of no retry, as before) and is handled like any other transport
+  failure today. GET raises for an HTTP error status; POST returns a
   status-aware :class:`StatusResponse` so a client can tell 201/200-replay/409/404 apart.
 * :func:`build_http_transport` — builds it from Connector Settings (Gate G4: the token is read with
   ``get_password``) and refuses an unset base URL or token, so a tick skips rather than posts blind.
@@ -24,13 +30,19 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
+from http.cookiejar import DefaultCookiePolicy
 from typing import Protocol
 from urllib.parse import urlsplit
 
 from .auth_circuit import AUTH_REFUSAL_STATUSES, AuthCircuit, AuthRefused
 from .credential_slots import PendingCredential, read_pending
 
-_TIMEOUT_S = 30
+# RT-1772: (connect, read). A dead endpoint fails in 5 s instead of 30 s; a slow answer still has 30 s.
+_CONNECT_TIMEOUT_S = 5
+_READ_TIMEOUT_S = 30
+_TIMEOUT = (_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S)
+# RT-1772: the pooled session stores no cookies (an edge cookie would otherwise ride on later calls).
+_NO_COOKIES = DefaultCookiePolicy(allowed_domains=[])
 
 # Development-only opt-in (RT-1259): exactly "1" lets ``dp2_base_url`` be plain ``http://``. Off by
 # default. An env var, not a Connector Settings field: no DocType/migration change, and a site
@@ -93,15 +105,24 @@ class RequestsTransport:
 		self._on_promote = on_promote
 		self._reload_token = reload_token
 		self._on_slot_error = on_slot_error
+		self._http = None  # the pooled requests.Session, made on the first call (requests is bench-only)
+
+	def _session(self):
+		if self._http is None:
+			import requests
+
+			session = requests.Session()
+			session.cookies.set_policy(_NO_COOKIES)
+			self._http = session
+		return self._http
 
 	def get(self, path: str, *, params: dict, headers: dict) -> dict:
-		import requests
-
 		if self._circuit is not None:
 			self._circuit.acquire()  # raises AuthCircuitOpen: no call leaves while the credential is refused
+		http = self._session()
 		r = self._send(
-			lambda token: requests.get(
-				self._base + path, params=params, headers={**_bearer(token), **headers}, timeout=_TIMEOUT_S
+			lambda token: http.get(
+				self._base + path, params=params, headers={**_bearer(token), **headers}, timeout=_TIMEOUT
 			)
 		)
 		self._observe(r.status_code, raise_on_refusal=True)
@@ -109,13 +130,12 @@ class RequestsTransport:
 		return r.json()
 
 	def post(self, path: str, *, json: dict, headers: dict) -> StatusResponse:
-		import requests
-
 		if self._circuit is not None:
 			self._circuit.acquire()
+		http = self._session()
 		r = self._send(
-			lambda token: requests.post(
-				self._base + path, json=json, headers={**_bearer(token), **headers}, timeout=_TIMEOUT_S
+			lambda token: http.post(
+				self._base + path, json=json, headers={**_bearer(token), **headers}, timeout=_TIMEOUT
 			)
 		)
 		# A POST client reads the status itself (heartbeat 401, ack 409/404), so the refusal is recorded

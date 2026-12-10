@@ -48,6 +48,11 @@ class _FakeRequests(types.ModuleType):
 		self.status = status
 		self.calls = []
 
+	def Session(self):  # RT-1772: the transport calls through one pooled session
+		return self
+
+	cookies = types.SimpleNamespace(set_policy=lambda policy: None)
+
 	def get(self, url, **kwargs):
 		self.calls.append(("GET", url))
 		return _Response(self.status, {"items": [], "cursor": "1"})

@@ -131,6 +131,8 @@ def test_100_refused_ticks_produce_exactly_one_sentry_capture(monkeypatch):
 		return _Resp(401)
 
 	fake.get = get
+	fake.Session = lambda: fake  # RT-1772: the transport calls through one pooled session
+	fake.cookies = types.SimpleNamespace(set_policy=lambda policy: None)
 	monkeypatch.setitem(sys.modules, "requests", fake)
 
 	clock = mock.Mock(return_value=1_000.0)

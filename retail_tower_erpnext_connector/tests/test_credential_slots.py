@@ -58,6 +58,11 @@ class _FakeRequests(types.ModuleType):
 		self.status = 200
 		self.calls: list[tuple[str, str]] = []
 
+	def Session(self):  # RT-1772: the transport calls through one pooled session
+		return self
+
+	cookies = types.SimpleNamespace(set_policy=lambda policy: None)
+
 	def _answer(self, method, headers):
 		token = headers["Authorization"].removeprefix("Bearer ")
 		self.calls.append((method, token))
