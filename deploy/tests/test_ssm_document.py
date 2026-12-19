@@ -91,7 +91,7 @@ def test_parameter_set(doc):
 	assert params["ExpectedVersion"]["allowedPattern"] == "^[0-9]+\\.[0-9]+\\.[0-9]+$"
 	assert params["RunId"]["allowedPattern"] == "^[0-9]{1,20}$"
 	assert params["MinFreeGiB"]["allowedPattern"] == "^[0-9]{1,3}$"
-	assert params["JiraKey"]["allowedPattern"] == "^RT-[1-9][0-9]{0,5}$"
+	assert params["JiraKey"]["allowedPattern"] == "^RTV?-[1-9][0-9]{0,5}$"
 	for name in ("Hold", "SaveCurrentImage"):
 		assert params[name]["allowedValues"] == ["true", "false"]
 	assert params["RollbackClass"]["allowedValues"] == ["image-only", "restore"]
