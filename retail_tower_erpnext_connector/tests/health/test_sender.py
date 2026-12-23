@@ -397,7 +397,8 @@ class TestPostingUnaffected:
 			f"{_POLLER}.run_posting_poll": poller.run_posting_poll,
 		}
 		for path in reversed(hooks.scheduler_events["cron"]["* * * * *"]):  # heartbeat first
-			jobs[path]()
+			if path in jobs:  # the supplier balance poller (RTV-42) is a separate job with its own tests
+				jobs[path]()
 
 		assert pages == [1]
 		assert ("warning", "connector.heartbeat.failed") in _levels(fake)

@@ -19,7 +19,9 @@ module runs the leg with the real :class:`FrappePurchasePort`, so ERPNext itself
 * a return of 2 of the 12 billed units posts a Purchase Receipt return (minus 2 at the warehouse) and a debit note
   against the invoice, both built by ERPNext's own ``make_return_doc``;
 * that debit note lowers what the invoice owes (RTV-42), also after a part payment; a return of a paid invoice stays
-  supplier credit; an invoice returned in full, at once or in parts, owes nothing to the cent.
+  supplier credit; an invoice returned in full, at once or in parts, owes nothing to the cent;
+* the supplier balance reader (RTV-42) reports exactly those figures, and a payment that uses the credit leaves
+  both the credit and the supplier's ledger at zero.
 
 Isolation as in ``test_rt1285_stock_ledger_db``: the test transaction with ``frappe.db.commit`` patched to a no-op,
 rolled back in cleanup. Runs only on a bench (``bench --site <site> run-tests``); without a connected site it skips.
@@ -72,6 +74,7 @@ class TestPurchaseReceiptOnBench(unittest.TestCase):
 		if not _connected_site():
 			self.skipTest("needs a bench site with the app installed (bench run-tests)")
 		from retail_tower_erpnext_connector.provisioner import site_ops
+		from retail_tower_erpnext_connector.tests.bench_support import ensure_fiscal_year
 		from retail_tower_erpnext_connector.tests.test_provisioner_site_ops_db import WIZARD_ARGS
 
 		if not site_ops.inspect()["setup_complete"]:
@@ -80,10 +83,12 @@ class TestPurchaseReceiptOnBench(unittest.TestCase):
 		if len(companies) != 1:
 			self.skipTest("the site does not have exactly one Company")
 		self.company = companies[0]
+		self.addCleanup(frappe.clear_cache)
 		self.addCleanup(frappe.db.rollback)
 		patcher = mock.patch.object(frappe.db, "commit", lambda *args, **kwargs: None)
 		patcher.start()
 		self.addCleanup(patcher.stop)
+		ensure_fiscal_year(2026)
 		self.warehouse = frappe.get_all(
 			"Warehouse",
 			filters={"company": self.company, "is_group": 0},
@@ -525,3 +530,129 @@ class TestPurchaseReceiptOnBench(unittest.TestCase):
 		print(f"RT-1692 bench debit note: {debit_note}")
 		self.assertEqual(debit_note["is_return"], 1)
 		self.assertEqual(Decimal(str(debit_note["grand_total"])), Decimal("-19.95"))  # 2 x 8.75 + 14% VAT
+
+	def _reading(self, max_rows=10000):
+		"""One supplier balance report of the site, limited to this test's supplier and documents."""
+		from retail_tower_erpnext_connector.connector.supplier_balance import contracts, frappe_glue, reader
+
+		request = contracts.SupplierBalanceRequest.from_wire(
+			{
+				"requestRef": "0d169200-0000-7000-8000-0000000000ff",
+				"requestedAt": "2026-12-03T12:00:00Z",
+				"expiresAt": "2099-01-01T00:00:00Z",
+				"currencyCode": frappe.db.get_value("Company", self.company, "default_currency"),
+				"maxRows": max_rows,
+			}
+		)
+		source = frappe_glue.FrappeBalanceSource()
+		source.open_snapshot()
+		wire = reader.build_report(source, request, read_at="2026-12-03T12:00:01.000Z").to_wire()
+		if wire["outcome"] == "failed":
+			return wire["failureCode"]
+		mine = "rt1692-bench-test"
+		return (
+			{
+				d["externalId"]: d["outstandingAmount"]
+				for d in wire["openDocuments"]
+				if d["sourceSystem"] == mine
+			},
+			[d["externalId"] for d in wire["cancelledDocuments"] if d["sourceSystem"] == mine],
+			[s["ledgerBalance"] for s in wire["suppliers"] if s["supplierRef"] == SUPPLIER_REF],
+		)
+
+	def test_the_reading_follows_the_invoice_the_credit_and_the_payment_that_uses_it(self):
+		invoice, note = f"supplier_invoice:{INVOICE_REF}", f"supplier_return:{RETURN_REF}"
+		store = self._billed()
+		self.assertEqual(self._reading(), ({invoice: "119.7"}, [], ["119.7"]))
+		self.assertEqual(self._reading(max_rows=1), "result_too_large")
+		self.assertEqual(self._post(store, self._payment_item("110.00"))[0], "posted")
+		self._return()
+		self.assertEqual(self._reading(), ({invoice: "9.7", note: "-19.95"}, [], ["-10.25"]))
+
+		# A second bill of the same supplier, by hand and with no Retail Tower key: only in the supplier's total.
+		first = frappe.get_doc("Purchase Invoice", {"rt_external_id": invoice, "docstatus": 1})
+		other = frappe.copy_doc(first)
+		other.update({"rt_external_id": None, "rt_source_system": None, "bill_no": "BY-HAND"})
+		for row in other.items:
+			row.update({"purchase_receipt": None, "pr_detail": None})
+		other.insert(ignore_permissions=True)
+		other.reload()
+		other.submit()
+		self.assertEqual(self._reading(), ({invoice: "9.7", note: "-19.95"}, [], ["109.45"]))
+		other.reload()
+		other.cancel()
+		self.assertEqual(self._reading(), ({invoice: "9.7", note: "-19.95"}, [], ["-10.25"]))
+
+	def _credit_payment(self, money, invoice_part, credit, payment_ref):
+		item = self._payment_item(money)
+		from retail_tower_erpnext_connector.connector.posting import contracts as c
+
+		body = item.supplier_payment
+		(allocation,) = body.allocations
+		return replace(
+			item,
+			external_id=f"supplier_payment:{payment_ref}",
+			supplier_payment=replace(
+				body,
+				payment_ref=payment_ref,
+				allocations=(replace(allocation, amount=invoice_part),),
+				credits=(c.SupplierPaymentCredit(f"supplier_return:{RETURN_REF}", credit),),
+			),
+		)
+
+	def test_a_payment_uses_supplier_credit_and_never_more_than_is_left(self):
+		store = self._billed()
+		self.assertEqual(self._post(store, self._payment_item("110.00"))[0], "posted")
+		self._return()  # 9.70 still owed, less than the 19.95 returned: all of it stays credit
+		refs = [f"0d169200-0000-7000-8000-0000000000e{n}" for n in range(3)]
+		outcome, ack = self._post(store, self._credit_payment("1.00", "9.70", "8.70", refs[0]))
+		self.assertEqual(outcome, "posted", ack)
+		payment = frappe.get_doc("Payment Entry", ack["documentRef"]["name"])
+		self.assertEqual(
+			(Decimal(str(payment.paid_amount)), Decimal(str(payment.unallocated_amount))), (Decimal("1"), 0)
+		)
+		note = f"supplier_return:{RETURN_REF}"
+		self.assertEqual(self._reading(), ({note: "-11.25"}, [], ["-11.25"]))
+
+		# The same work item again changes nothing.
+		again, replay = self._post(_Store(), self._credit_payment("1.00", "9.70", "8.70", refs[0]))
+		self.assertEqual((again, replay["documentRef"]), ("posted", ack["documentRef"]))
+		self.assertEqual(self._reading()[0], {note: "-11.25"})
+
+	def test_a_payment_whose_debit_note_was_cancelled_since_is_reconciled_never_refused(self):
+		store = self._billed()
+		self.assertEqual(self._post(store, self._payment_item("110.00"))[0], "posted")
+		self._return()
+		item = self._credit_payment("1.00", "9.70", "8.70", "0d169200-0000-7000-8000-0000000000e5")
+		_, first = self._post(store, item)
+		frappe.get_doc("Purchase Invoice", {"rt_external_id": f"supplier_return:{RETURN_REF}"}).cancel()
+		outcome, ack = self._post(_Store(), item)  # offered again: the first acknowledgement was lost
+		self.assertEqual(
+			(outcome, ack["documentRef"]), ("reconciliation_required", first["documentRef"]), ack
+		)
+
+	def test_more_credit_than_is_left_refuses_the_payment_and_writes_nothing(self):
+		store = self._billed()
+		self.assertEqual(self._post(store, self._payment_item("50.00"))[0], "posted")
+		self._return("7")  # 69.83 returned, 69.70 owed: credit
+		before = self._reading()
+		item = self._credit_payment("0.10", "69.70", "69.60", "0d169200-0000-7000-8000-0000000000e4")
+		over = replace(
+			item,
+			supplier_payment=replace(
+				item.supplier_payment,
+				credits=tuple(replace(x, amount="69.84") for x in item.supplier_payment.credits),
+			),
+		)
+		outcome, ack = self._post(store, over)
+		self.assertEqual(outcome, "permanently_rejected", ack)
+		self.assertIn("credit_not_available", ack["reason"]["message"])
+		self.assertEqual(self._reading(), before)
+		self.assertEqual(self._post(store, item)[0], "posted")
+		self.assertEqual(self._reading()[2], ["-0.23"])
+
+	def test_a_document_cancelled_in_erpnext_is_reported_as_cancelled(self):
+		self._billed()
+		invoice = f"supplier_invoice:{INVOICE_REF}"
+		frappe.get_doc("Purchase Invoice", {"rt_external_id": invoice, "docstatus": 1}).cancel()
+		self.assertEqual(self._reading(), ({}, [invoice], []))

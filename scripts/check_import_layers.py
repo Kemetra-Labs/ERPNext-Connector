@@ -68,6 +68,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
 	"bin_view": ("connector.bin_view",),
 	"stock_import": ("connector.stock_import",),
 	"health": ("connector.health",),
+	"supplier_balance": ("connector.supplier_balance",),
 	# Frappe-loaded surfaces (DocType controllers and the Script Report). They read foundation only.
 	"frappe_ui": ("connector.doctype", "connector.report"),
 	# Frappe migrations. A patch may call the one index helper it applies (see IGNORED below).
@@ -85,7 +86,7 @@ POSTING_ADAPTERS = (
 	"connector.posting.compatibility_glue",
 )
 
-FEATURES = ("posting", "bin_view", "stock_import", "health")
+FEATURES = ("posting", "bin_view", "stock_import", "health", "supplier_balance")
 UPPER = ("provisioner", "entrypoints")
 SURFACES = ("frappe_ui", "patches")
 
@@ -93,11 +94,28 @@ SURFACES = ("frappe_ui", "patches")
 # or an entry point, so one upward edge is one violation and one ignore entry. ``ignore`` entries live in IGNORED, keyed by contract name.
 CONTRACTS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 	("foundation-below-features", ("foundation",), (*FEATURES, *SURFACES)),
-	("posting-independent", ("posting",), ("bin_view", "stock_import", "health", *SURFACES)),
-	("bin_view-independent", ("bin_view",), ("posting", "stock_import", "health", *SURFACES)),
+	(
+		"posting-independent",
+		("posting",),
+		("bin_view", "stock_import", "health", "supplier_balance", *SURFACES),
+	),
+	(
+		"bin_view-independent",
+		("bin_view",),
+		("posting", "stock_import", "health", "supplier_balance", *SURFACES),
+	),
 	# stock_import may reuse bin_view (it feeds the same Bin view).
-	("stock_import-independent", ("stock_import",), ("posting", "health", *SURFACES)),
-	("health-independent", ("health",), ("posting", "bin_view", "stock_import", *SURFACES)),
+	("stock_import-independent", ("stock_import",), ("posting", "health", "supplier_balance", *SURFACES)),
+	(
+		"health-independent",
+		("health",),
+		("posting", "bin_view", "stock_import", "supplier_balance", *SURFACES),
+	),
+	(
+		"supplier_balance-independent",
+		("supplier_balance",),
+		("posting", "bin_view", "stock_import", "health", *SURFACES),
+	),
 	("frappe_ui-reads-foundation-only", ("frappe_ui",), (*FEATURES, "patches")),
 	("patches-are-leaves", ("patches",), (*FEATURES, "foundation", "frappe_ui")),
 	("provisioner-below-entrypoints", ("provisioner",), (*FEATURES, *SURFACES, "entrypoints")),

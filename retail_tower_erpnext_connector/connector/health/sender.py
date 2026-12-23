@@ -24,7 +24,7 @@ heartbeat — ends in one structured log line and the job returns normally; noth
 nothing is retried within the tick (the next minute's beat is the retry). The heartbeat is a
 separate scheduled job that shares no work state with the posting or bin-view pollers, so a failing
 heartbeat never blocks, delays or alters posting. The one thing it shares with them is the RT-1429 auth
-circuit: all four use the same Backend-Core credential, so a refusal seen by any of them holds back all
+circuit: they all use the same Backend-Core credential, so a refusal seen by any of them holds back all
 of them (the heartbeat included) until the next probe, and the first heartbeat after a deploy is the
 start-up credential check. Log lines carry the error class, the HTTP status
 and error code, and a scrubbed message only — never the token or a request header.

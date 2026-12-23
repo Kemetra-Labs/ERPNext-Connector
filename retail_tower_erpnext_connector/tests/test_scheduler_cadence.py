@@ -14,6 +14,9 @@ from retail_tower_erpnext_connector import hooks
 POSTING_POLLER = "retail_tower_erpnext_connector.connector.posting.poller.run_posting_poll"
 BIN_VIEW_POLLER = "retail_tower_erpnext_connector.connector.bin_view.poller.run_bin_view_poll"
 STOCK_IMPORT_POLLER = "retail_tower_erpnext_connector.connector.stock_import.poller.run_stock_import_poll"
+SUPPLIER_BALANCE_POLLER = (
+	"retail_tower_erpnext_connector.connector.supplier_balance.poller.run_supplier_balance_poll"
+)
 HEARTBEAT = "retail_tower_erpnext_connector.connector.health.sender.run_heartbeat"
 
 
@@ -41,3 +44,8 @@ def test_heartbeat_runs_every_minute():
 	# RT-564: Backend-Core marks an instance stale 5 minutes after its last heartbeat (spec 020),
 	# so the beat runs every minute, its own job beside the posting poller.
 	assert _cron_expressions_for(HEARTBEAT) == ["* * * * *"]
+
+
+def test_supplier_balance_poller_runs_every_minute():
+	# RTV-42: a person who opens a supplier may be waiting for the reading.
+	assert _cron_expressions_for(SUPPLIER_BALANCE_POLLER) == ["* * * * *"]

@@ -107,6 +107,26 @@ def test_an_open_circuit_holds_the_tick_back_before_any_transport_exists(frappe_
 	assert TOKEN not in str(held.value)
 
 
+def test_a_job_that_may_not_probe_waits_until_another_job_closed_the_circuit(frappe_stub):
+	settings = _Settings()
+	_open_the_circuit(settings)
+	frappe_stub.values[auth_circuit_store.CACHE_KEY]["next_probe_at"] = 0.0  # a probe is due
+	with pytest.raises(AuthCircuitOpen):
+		auth_circuit_store.guarded_transport(settings, job_name="b", request_id="rid", may_probe=False)
+	auth_circuit_store.guarded_transport(settings, job_name="posting_poll", request_id="rid")
+	auth_circuit_store.reset_auth_circuit()
+	auth_circuit_store.guarded_transport(settings, job_name="b", request_id="rid", may_probe=False)
+
+
+def test_a_circuit_opened_while_its_call_was_in_flight_is_not_closed_by_that_job(frappe_stub):
+	settings = _Settings()
+	observed = auth_circuit_store.build_auth_circuit(settings, may_close=False)
+	_open_the_circuit(settings)
+	assert observed.record_success() is False
+	assert observed.blocked()
+	assert auth_circuit_store.build_auth_circuit(settings).record_success() is True
+
+
 def test_pasting_a_new_token_closes_the_circuit_on_the_very_next_tick(frappe_stub):
 	# The credential id is unchanged (the lab never set it): only the token differs. No Settings hook is
 	# involved, so this holds however the token was changed (form, bench, provisioner).

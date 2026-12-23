@@ -1,19 +1,25 @@
 # Copyright (c) 2026, Retail Tower OS and contributors
 # For license information, please see license.txt
 
-"""The ``supplier_payment`` leg (RT-1692, W10 I-10c; posting feed 1.19.0-draft): one payment to a supplier as one
+"""The ``supplier_payment`` leg (RT-1692, W10 I-10c; posting feed 1.22.0-draft): one payment to a supplier as one
 submitted ERPNext Payment Entry (``Pay``), exactly once, verified, never faked.
 
 Pure orchestration over an injected :class:`SupplierPaymentPort` (``frappe_purchase_port`` in production). What it
-guarantees (plan Confluence page 105381890; posting feed 1.19.0-draft):
+guarantees (plan Confluence page 105381890; posting feed 1.22.0-draft):
 
   - ``cash`` pays from the Company's Mode of Payment ``Cash`` account, ``bank_transfer`` from the Company's default
     bank account; a Company without that account refuses the payment (an operator sets it);
   - each allocation pays a supplier invoice the Connector posted, found by its provenance key: one not posted yet is
     ``failed_transient`` (Backend-Core re-offers the payment); one cancelled, of another supplier, or with less
     outstanding than the allocation refuses the WHOLE payment before anything is written;
+  - each credit (RTV-42) uses what is left of an earlier return's debit note, found by its provenance key, as one
+    NEGATIVE row of the same Payment Entry. ERPNext accepts rows that do not add up to the amount, so the sum is
+    checked when the work item is parsed; a debit note that is cancelled, of another supplier or without enough
+    credit left refuses the whole payment (``credit_not_available``), and one not posted yet is transient;
   - the posting date is the work item's ``businessDate`` (a Payment Entry has no posting time);
-  - exactly once by the provenance key, across Draft, submitted and cancelled documents;
+  - exactly once by the provenance key, across Draft, submitted and cancelled documents. The key is looked up before
+    anything can refuse the payment: a refusal tells Backend-Core that the debt is payable again, so a payment that
+    exists, or whose lookup failed, is never refused;
   - after the write the Supplier's ledger is debited with exactly the amount. A mismatch on a persisted document is
     ``reconciliation_required``, never a false ``posted``.
 """
@@ -29,6 +35,7 @@ from .idempotency import IdempotencyStore
 from .purchase_flow import (
 	PurchaseDuplicateProvenance,
 	PurchaseErpPort,
+	PurchaseRefused,
 	PurchaseTransient,
 	_refuse,
 	posting_stamp,
@@ -49,14 +56,16 @@ class ExistingPayment:
 	party: str
 	posting_date: str
 	paid_amount: str
-	references: tuple[tuple[str, str], ...]  # (Purchase Invoice name, allocated amount)
+	references: tuple[
+		tuple[str, str], ...
+	]  # (Purchase Invoice name, allocated amount; negative: credit used)
 	in_flight: bool = False
 	failure: str | None = None
 
 
 @dataclass(frozen=True)
 class PostedInvoice:
-	"""A Purchase Invoice found by provenance: name, docstatus, supplier and what is still outstanding."""
+	"""A Purchase Invoice or debit note found by provenance, with what is outstanding (credit left: negative)."""
 
 	name: str
 	docstatus: int
@@ -120,9 +129,9 @@ def classify_payment(
 	supplier: str,
 	posting_date: str,
 	amount: str,
-	refs: tuple[tuple[str, str], ...] | None,
+	refs: tuple[tuple[str, str], ...],
 ) -> _Decision:
-	"""Draft-aware, fail-closed, as the other purchase legs. ``refs`` None: allocations not resolved (not compared)."""
+	"""Draft-aware, fail-closed, as the other purchase legs."""
 	if not docs:
 		return _Decision("proceed")
 	submitted = [d for d in docs if d.docstatus == 1]
@@ -130,9 +139,7 @@ def classify_payment(
 		return _Decision("reconcile", submitted[0], f"{len(submitted)} submitted payments carry this key")
 	if submitted:
 		doc = submitted[0]
-		why = payment_mismatch(
-			doc, supplier, posting_date, amount, refs if refs is not None else doc.references
-		)
+		why = payment_mismatch(doc, supplier, posting_date, amount, refs)
 		return _Decision("reconcile", doc, why) if why else _Decision("echo", doc)
 	if len(docs) > 1:
 		return _Decision("reconcile", docs[0], f"{len(docs)} payments carry this key")
@@ -206,43 +213,30 @@ def post_payment(
 	port: SupplierPaymentPort,
 	env: tuple[str, UomMap],
 ) -> str:
-	site_tz, _uom_map = env
 	body = work_item.supplier_payment
 	assert body is not None  # parse guarantees the kind's own body
-	problem = payment_shape_problem(work_item, body)
-	if problem:
-		raise _refuse("invalid_shape", problem)
-	try:
-		posting_date = posting_stamp(work_item.business_date, body.recorded_at, site_tz).posting_date
-	except ValueError as exc:
-		raise _refuse("invalid_shape", str(exc)) from exc
-	if not port.indexes_ready():
-		return acker.transient()
-	company = port.company()
-	supplier = port.ensure_supplier(body.supplier)
-	key = (work_item.source_system, work_item.external_id)
-	refs = _allocations(work_item, body, port, supplier, check_outstanding=False)
-	decision = classify_payment(port.existing_payments(*key), supplier, posting_date, body.amount, refs)
-	if decision.action != "proceed":
-		return _existing(work_item, acker, store, port, decision, body)
-	refs = _allocations(work_item, body, port, supplier, check_outstanding=True)
-	accounts = _accounts(body, port, company, supplier)
+	# Until the lookup has answered, and once it has found a document, nothing below may end in a refusal: every
+	# way out is a posted, reconciled or transient ack, also when sending that ack fails.
+	existing = _lookup(work_item, port)
+	if existing:
+		return _settle(work_item, acker, store, port, env[0], existing)
+	intent = _resolve(work_item, body, port, env[0], check_outstanding=True)
 	payload = build_payment(
 		body,
-		company=company,
-		supplier=supplier,
-		posting_date=posting_date,
-		accounts=accounts,
-		provenance=key,
-		refs=refs,
+		company=intent.company,
+		supplier=intent.supplier,
+		posting_date=intent.posting_date,
+		accounts=_accounts(body, port, intent.company, intent.supplier),
+		provenance=(work_item.source_system, work_item.external_id),
+		refs=intent.refs,
 	)
 	try:
 		name = port.submit(payload)
 	except PurchaseDuplicateProvenance:
-		decision = classify_payment(port.existing_payments(*key), supplier, posting_date, body.amount, refs)
-		if decision.action == "proceed":
-			return acker.transient()
-		return _existing(work_item, acker, store, port, decision, body)
+		existing = _lookup(work_item, port)
+		if not existing:
+			raise PurchaseTransient("the key is taken, but its document is not visible yet") from None
+		return _settle(work_item, acker, store, port, env[0], existing)
 	ref = ErpnextDocumentRef(doctype=PAYMENT_ENTRY, name=name)
 	acker.created = ref
 	problem = _verification_problem(port, name, body)
@@ -250,6 +244,82 @@ def post_payment(
 		return acker.reconcile(ref, f"verification failed: {problem}")
 	_record(store, work_item, ref)
 	return acker.posted(ref)
+
+
+@dataclass(frozen=True)
+class _Intent:
+	"""The work item in ERPNext's terms."""
+
+	company: str
+	supplier: str
+	posting_date: str
+	refs: tuple[tuple[str, str], ...]
+
+
+def _lookup(work_item: PostingWorkItem, port: SupplierPaymentPort) -> list[ExistingPayment]:
+	"""The documents that carry this payment's key. While that is unknown the payment is never refused:
+	Backend-Core would offer the debt again although ERPNext may already have paid it."""
+	try:
+		if not port.indexes_ready():
+			raise PurchaseTransient("the unique provenance index is absent")
+		return port.existing_payments(work_item.source_system, work_item.external_id)
+	except PurchaseTransient:
+		raise
+	except Exception as exc:
+		raise PurchaseTransient(f"existing payments could not be read: {type(exc).__name__}") from exc
+
+
+def _resolve(
+	work_item: PostingWorkItem,
+	body: SupplierPaymentPosting,
+	port: SupplierPaymentPort,
+	site_tz: str,
+	*,
+	check_outstanding: bool,
+) -> _Intent:
+	problem = payment_shape_problem(work_item, body)
+	if problem:
+		raise _refuse("invalid_shape", problem)
+	try:
+		posting_date = posting_stamp(work_item.business_date, body.recorded_at, site_tz).posting_date
+	except ValueError as exc:
+		raise _refuse("invalid_shape", str(exc)) from exc
+	company = port.company()
+	supplier = port.ensure_supplier(body.supplier)
+	refs = _references(work_item, body, port, supplier, check_outstanding=check_outstanding)
+	return _Intent(company, supplier, posting_date, refs)
+
+
+def _settle(
+	work_item: PostingWorkItem,
+	acker: _Acker,
+	store: IdempotencyStore,
+	port: SupplierPaymentPort,
+	site_tz: str,
+	existing: list[ExistingPayment],
+) -> str:
+	"""Ack a payment ERPNext already has. It is never refused, whatever became of its supplier, invoices or credits
+	since: a refusal says that no money was booked."""
+	body = work_item.supplier_payment
+	assert body is not None
+	try:
+		intent = _resolve(work_item, body, port, site_tz, check_outstanding=False)
+	except PurchaseTransient:
+		raise
+	except PurchaseRefused as exc:
+		decision = _unmatched(existing, f"{exc.code}: {exc.message}")
+	except Exception as exc:
+		raise PurchaseTransient(f"the payment could not be compared: {type(exc).__name__}") from exc
+	else:
+		decision = classify_payment(existing, intent.supplier, intent.posting_date, body.amount, intent.refs)
+	return _existing(work_item, acker, store, port, decision, body)
+
+
+def _unmatched(docs: list[ExistingPayment], why: str) -> _Decision:
+	doc = next((d for d in docs if d.docstatus == 1), docs[0])
+	if len(docs) == 1 and doc.in_flight:
+		return _Decision("in_flight", doc)
+	return _Decision("reconcile", doc, f"{doc.name} exists and can no longer be compared: {why}")
 
 
 def _accounts(
@@ -273,6 +343,52 @@ def _accounts(
 	if not paid_to:
 		raise _refuse("unmapped_bucket", f"no payable account for Supplier {supplier!r}")
 	return paid_from, paid_to
+
+
+def _references(
+	work_item: PostingWorkItem,
+	body: SupplierPaymentPosting,
+	port: SupplierPaymentPort,
+	supplier: str,
+	*,
+	check_outstanding: bool,
+) -> tuple[tuple[str, str], ...]:
+	"""The Payment Entry's rows: each invoice with its amount, then each debit note with its amount negative."""
+	return (
+		*_allocations(work_item, body, port, supplier, check_outstanding=check_outstanding),
+		*_credits(work_item, body, port, supplier, check_outstanding=check_outstanding),
+	)
+
+
+def _credits(
+	work_item: PostingWorkItem,
+	body: SupplierPaymentPosting,
+	port: SupplierPaymentPort,
+	supplier: str,
+	*,
+	check_outstanding: bool,
+) -> list[tuple[str, str]]:
+	out: list[tuple[str, str]] = []
+	for credit in body.credits:
+		key = credit.return_external_id
+		if not key.startswith("supplier_return:"):
+			raise _refuse("invalid_shape", f"credit {key!r} is not a supplier return")
+		found = port.posted_invoices(work_item.source_system, key)
+		if not found or any(d.docstatus == 0 for d in found):
+			raise PurchaseTransient(f"the debit note of {key} is not posted yet")
+		note = found[0]
+		if len(found) != 1 or note.docstatus != 1:
+			raise _refuse("credit_not_available", f"the debit note of {key} is cancelled or posted twice")
+		if note.supplier != supplier:
+			raise _refuse("credit_not_available", f"{note.name} is of {note.supplier!r}, not {supplier!r}")
+		left = -Decimal(note.outstanding)
+		if check_outstanding and Decimal(credit.amount) > left:
+			raise _refuse(
+				"credit_not_available",
+				f"{credit.amount} used from {note.name}, which has {max(left, 0)} left",
+			)
+		out.append((note.name, f"-{credit.amount}"))
+	return out
 
 
 def _allocations(
@@ -328,11 +444,11 @@ def _existing(
 	doc = decision.document
 	assert doc is not None
 	if decision.action == "in_flight":
-		return acker.transient()
+		raise PurchaseTransient(f"{doc.name} is being posted")
 	ref = ErpnextDocumentRef(doctype=PAYMENT_ENTRY, name=doc.name)
+	acker.created = ref  # it exists: any failure from here, also of the ack itself, reconciles it
 	if decision.action == "reconcile":
 		return acker.reconcile(ref, decision.message)
-	acker.created = ref  # it exists: an unexpected read-back failure reconciles it, never rejects as unposted
 	problem = _verification_problem(port, doc.name, body)
 	if problem:
 		return acker.reconcile(ref, f"verification failed on the existing document: {problem}")

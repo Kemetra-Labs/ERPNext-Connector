@@ -44,6 +44,8 @@ ALLOWED_SCHEDULED_JOBS = frozenset(
 		"retail_tower_erpnext_connector.connector.health.sender.run_heartbeat",
 		# RT-1436 / RT-1287: the stock-import poller (still gated by its site-config switch).
 		"retail_tower_erpnext_connector.connector.stock_import.poller.run_stock_import_poll",
+		# RTV-42: the supplier balance reader (read-only on ERPNext; reports when Backend-Core asks).
+		"retail_tower_erpnext_connector.connector.supplier_balance.poller.run_supplier_balance_poll",
 	}
 )
 

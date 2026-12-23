@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.21.0-draft, including the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.22.0-draft, including the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -1045,7 +1045,9 @@ _SUPPLIER_PAYMENT_KEYS = (
 	"currencyCode",
 	"amount",
 	"allocations",
+	"credits",
 )
+_SUPPLIER_PAYMENT_CREDIT_KEYS = ("returnExternalId", "amount")
 _SUPPLIER_PAYMENT_ALLOCATION_KEYS = ("invoiceExternalId", "amount")
 _PURCHASE_RETURN_KEYS = (
 	"returnRef",
@@ -1318,11 +1320,31 @@ class SupplierPaymentAllocation:
 
 
 @dataclass(frozen=True)
+class SupplierPaymentCredit:
+	"""012 ``SupplierPaymentCredit`` (RTV-42) — the part of one supplier return's credit a payment uses."""
+
+	return_external_id: str
+	amount: str
+
+	@classmethod
+	def from_wire(cls, wire: Mapping[str, object]) -> SupplierPaymentCredit:
+		wire = _require_object(wire, "SupplierPaymentCredit")
+		_reject_unknown_keys(wire, _SUPPLIER_PAYMENT_CREDIT_KEYS, "SupplierPaymentCredit", "purchase")
+		return cls(
+			return_external_id=_bounded_str(
+				wire["returnExternalId"], "SupplierPaymentCredit.returnExternalId", 200
+			),
+			amount=_positive_amount(wire, "amount", "SupplierPaymentCredit"),
+		)
+
+
+@dataclass(frozen=True)
 class SupplierPaymentPosting:
 	"""012 ``SupplierPaymentPosting`` — one payment to a supplier, posted as one Payment Entry (Pay).
 
 	``cash`` pays from the store's cash account and names the store; ``bank_transfer`` pays from the Company's
-	default bank account and names none. The allocations must sum exactly to ``amount``.
+	default bank account and names none. The allocations less the ``credits`` (RTV-42: unused credit of earlier
+	returns, left out when there is none) must sum exactly to ``amount``, the money paid.
 	"""
 
 	payment_ref: str
@@ -1334,6 +1356,7 @@ class SupplierPaymentPosting:
 	currency_code: str
 	amount: str
 	allocations: tuple[SupplierPaymentAllocation, ...]
+	credits: tuple[SupplierPaymentCredit, ...] = ()
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> SupplierPaymentPosting:
@@ -1354,8 +1377,19 @@ class SupplierPaymentPosting:
 			SupplierPaymentAllocation.from_wire,
 			limit=50,
 		)
-		if sum(Decimal(a.amount) for a in allocations) != Decimal(amount):
-			raise ValueError("SupplierPaymentPosting.allocations must sum exactly to amount")
+		credits: tuple[SupplierPaymentCredit, ...] = ()
+		if "credits" in wire:
+			credits = _purchase_rows(
+				wire.get("credits"),
+				"SupplierPaymentPosting.credits",
+				SupplierPaymentCredit.from_wire,
+				limit=50,
+			)
+		used = sum(Decimal(credit.amount) for credit in credits)
+		if sum(Decimal(a.amount) for a in allocations) - used != Decimal(amount):
+			raise ValueError("SupplierPaymentPosting.allocations less credits must sum exactly to amount")
+		if len({credit.return_external_id for credit in credits}) != len(credits):
+			raise ValueError("SupplierPaymentPosting.credits must not repeat a return")
 		if len({a.invoice_external_id for a in allocations}) != len(allocations):
 			raise ValueError("SupplierPaymentPosting.allocations must not repeat an invoice")
 		return cls(
@@ -1368,6 +1402,7 @@ class SupplierPaymentPosting:
 			currency_code=_currency(wire["currencyCode"], "SupplierPaymentPosting"),
 			amount=amount,
 			allocations=allocations,
+			credits=credits,
 		)
 
 

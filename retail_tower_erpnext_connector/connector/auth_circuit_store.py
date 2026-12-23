@@ -81,8 +81,17 @@ def _fingerprint(token: str) -> str:
 	return digest.hex()[:12]
 
 
-def build_auth_circuit(settings) -> AuthCircuit:
-	return AuthCircuit(FrappeCircuitStore(), credential_key=credential_key(settings))
+def build_auth_circuit(settings, *, may_close: bool = True) -> AuthCircuit:
+	circuit_type = AuthCircuit if may_close else _ObservedCircuit
+	return circuit_type(FrappeCircuitStore(), credential_key=credential_key(settings))
+
+
+class _ObservedCircuit(AuthCircuit):
+	"""For a route whose answer proves nothing about the credential: it can open the circuit, never close it, also
+	when another job opened it while the call was in flight."""
+
+	def record_success(self) -> bool:
+		return False
 
 
 def reset_auth_circuit() -> None:
@@ -147,12 +156,15 @@ def _on_close(job_name: str, request_id: str) -> Callable[[], None]:
 	return closed
 
 
-def guarded_transport(settings, *, job_name: str, request_id: str):
-	"""``build_http_transport`` plus the auth circuit. Raises :class:`AuthCircuitOpen` while held back."""
+def guarded_transport(settings, *, job_name: str, request_id: str, may_probe: bool = True):
+	"""``build_http_transport`` plus the auth circuit. Raises :class:`AuthCircuitOpen` while held back.
+
+	``may_probe`` False: wait until another job closed the circuit. For a route Backend-Core may not serve yet: it
+	answers 404 before it authenticates, which would look like an accepted credential."""
 	from . import http_transport
 
-	circuit = build_auth_circuit(settings)
-	if circuit.blocked():
+	circuit = build_auth_circuit(settings, may_close=may_probe)
+	if circuit.blocked() or (not may_probe and circuit.next_probe_at() is not None):
 		raise AuthCircuitOpen(circuit.retry_in_s())
 	return http_transport.build_http_transport(
 		settings,

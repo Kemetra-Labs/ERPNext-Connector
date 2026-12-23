@@ -96,6 +96,10 @@ scheduler_events = {
 			# failing heartbeat never touches posting. Every minute against Backend-Core's 5-minute
 			# staleness threshold. Read-only on the ERPNext side.
 			"retail_tower_erpnext_connector.connector.health.sender.run_heartbeat",
+			# RTV-42 — reports what ERPNext says the tenant owes its suppliers, when Backend-Core asks.
+			# Every minute because a person may be waiting for it; its own job, so a slow read never holds
+			# back posting. Reads only; an idle tick is one GET.
+			"retail_tower_erpnext_connector.connector.supplier_balance.poller.run_supplier_balance_poll",
 		],
 		"*/5 * * * *": [
 			# The 019 bin-view poller — pulls wanted Bin-view reads from Data-Pulse-2,
