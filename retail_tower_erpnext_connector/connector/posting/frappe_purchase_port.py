@@ -20,6 +20,7 @@ no landed cost, and a Draft being locked while it is submitted.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal
 
 import frappe
@@ -39,13 +40,16 @@ from .purchase_flow import (
 	StockLedgerRow,
 )
 from .purchase_invoice_flow import PURCHASE_INVOICE, InvoiceTotals, ReceiptLine
-from .purchase_return_flow import InvoiceLine
+from .purchase_return_flow import DebitNoteEffect, InvoiceLine, InvoiceReturns
 from .supplier_payment_flow import PAYMENT_ENTRY, ExistingPayment, PostedInvoice
 from .warehouse_policy import FrozenWarehouseRejected, assert_postable_warehouse
 
 _SAVEPOINT = "rt_purchase_submit"
 _ROW_FIELD = "rt_line_ref"
 _ITEM_TABLE = {"Purchase Receipt": "Purchase Receipt Item", "Purchase Invoice": "Purchase Invoice Item"}
+_ROUNDING_ROW = (
+	"Rounding to the supplier's invoice total"  # also finds it on posted invoices: never reword it
+)
 _DEFAULT_SUPPLIER_GROUP = "All Supplier Groups"
 # RT-1688 / RT-1692: the per-tenant VAT switch (the sales template's ``disabled`` flag) and the purchase template.
 _SALES_VAT_TEMPLATE = ("Sales Taxes and Charges Template", "RT VAT 14% included")
@@ -317,8 +321,49 @@ class FrappePurchasePort:
 				"return_not_allowed", f"{against} has no returnable row for every returned line"
 			)
 		doc.set("items", kept)
+		if doctype == PURCHASE_INVOICE:
+			doc.update_outstanding_for_self = 0  # RTV-42: off the invoice's balance, not a separate credit
+			# ``make_return_doc`` copies the whole rounding cent onto every partial return
+			doc.set("taxes", [t for t in doc.taxes if t.description != _ROUNDING_ROW])
 		doc.update(header)
 		return doc.as_dict()
+
+	@_reads
+	def invoice_returns(self, name: str) -> InvoiceReturns:
+		notes = frappe.get_all(
+			PURCHASE_INVOICE,
+			filters={"return_against": name, "is_return": 1, "docstatus": 1},
+			fields=["name", "grand_total"],
+		)
+		returned: dict[str, Decimal] = {}
+		for note in notes:
+			for row, qty in self.return_rows(PURCHASE_INVOICE, note["name"]).items():
+				returned[row] = returned.get(row, Decimal(0)) + Decimal(qty)
+		rows = frappe.get_all(
+			_ITEM_TABLE[PURCHASE_INVOICE], filters={"parent": name}, fields=["name", "qty", "amount"]
+		)
+		return InvoiceReturns(
+			str(frappe.db.get_value(PURCHASE_INVOICE, name, "grand_total")),
+			len(rows),
+			{r["name"]: str(r["qty"]) for r in rows if r["amount"]},
+			{row: str(qty) for row, qty in returned.items()},
+			tuple(str(note["grand_total"]) for note in notes),
+		)
+
+	@_reads
+	def debit_note_effect(self, name: str) -> DebitNoteEffect:
+		entries = frappe.get_all(
+			"GL Entry",
+			filters={
+				"voucher_type": PURCHASE_INVOICE,
+				"voucher_no": name,
+				"party_type": "Supplier",
+				"is_cancelled": 0,
+			},
+			pluck="against_voucher",
+		)
+		own = frappe.db.get_value(PURCHASE_INVOICE, name, "update_outstanding_for_self")
+		return DebitNoteEffect(bool(int(own or 0)), tuple(sorted({v or "" for v in entries})))
 
 	# -- Supplier payments -----------------------------------------------------------------------------
 
@@ -403,14 +448,25 @@ class FrappePurchasePort:
 	def submit_checked(self, payload: dict, check, settle_to: str | None = None) -> str:
 		"""Insert the Draft, let ``check`` (when given) judge ERPNext's own grand total, bring it to exactly
 		``settle_to`` (when given) with a rounding row, then submit; any failure rolls back."""
+		return self._submit(payload, check, None if settle_to is None else lambda _total: settle_to)
+
+	def submit_debit_note(self, payload: dict, settle: Callable[[str], str | None]) -> str:
+		return self._submit(payload, None, settle)
+
+	def _submit(self, payload: dict, check, settle: Callable[[str], str | None] | None) -> str:
 		frappe.db.savepoint(_SAVEPOINT)
 		try:
 			doc = frappe.get_doc(payload)
 			doc.insert()
 			problem = check(str(doc.grand_total)) if check is not None else None
-			if not problem and settle_to is not None:
+			settle_to = settle(str(doc.grand_total)) if settle is not None and not problem else None
+			if settle_to is not None:
 				problem = self._settle(doc, Decimal(settle_to))
 			if not problem:
+				if payload.get("update_outstanding_for_self") == 0:
+					# While inserting, ERPNext compares the debit note's total from BEFORE it is recalculated with the
+					# invoice's balance and may turn this back to 1. The totals are final now: let submit decide.
+					doc.update_outstanding_for_self = 0
 				doc.submit()
 				return doc.name
 		except BaseException as exc:
@@ -439,7 +495,7 @@ class FrappePurchasePort:
 				"add_deduct_tax": "Add" if difference > 0 else "Deduct",
 				"account_head": account,
 				"cost_center": cost_center,
-				"description": "Rounding to the supplier's invoice total",
+				"description": _ROUNDING_ROW,
 				"tax_amount": float(abs(difference)),
 			},
 		)

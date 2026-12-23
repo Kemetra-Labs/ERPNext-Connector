@@ -12,10 +12,16 @@ guarantees (plan Confluence page 105381890; posting feed 1.19.0-draft):
     quantity. The Connector never prices a return;
   - when the receipt was billed (``invoiceExternalId``), a debit note follows: a Purchase Invoice return against that
     invoice, also from ``make_return_doc`` (its VAT row included), for the same rows and quantities;
+  - the debit note comes off the invoice's own balance (RTV-42). When it is larger than what the invoice still owes,
+    ERPNext keeps the whole of it as supplier credit; its ledger row must agree with whichever happened;
+  - the return that completes an invoice is brought to exactly what is left of its total, by a rounding row of cents,
+    so an invoice returned in full owes nothing. Not covered: parts whose rounding already passed the invoice total,
+    and a debit note made by hand without its original rows. There ERPNext's own cents stay;
   - each document carries the work item's provenance key on its own doctype, so each is posted exactly once: a retry
     after the receipt return posted echoes it and goes on to the debit note;
   - the receipt or invoice not posted yet is ``failed_transient``; one cancelled, of another supplier, or without a
-    returned row refuses the WHOLE return before anything is written;
+    returned row refuses the WHOLE return before anything is written. A debit note refused after the receipt return
+    was submitted is ``reconciliation_required``: the goods left in ERPNext, the Supplier was not debited;
   - after each write: the Stock Ledger shows exactly minus each quantity at the warehouse, and the debit note credits
     back exactly its (negative) grand total to the Supplier. A mismatch is ``reconciliation_required``.
 """
@@ -23,6 +29,7 @@ guarantees (plan Confluence page 105381890; posting feed 1.19.0-draft):
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol
@@ -35,6 +42,7 @@ from .purchase_flow import (
 	ExistingPurchase,
 	PurchaseDuplicateProvenance,
 	PurchaseErpPort,
+	PurchaseRefused,
 	PurchaseTransient,
 	StockLedgerRow,
 	_refuse,
@@ -43,6 +51,27 @@ from .purchase_flow import (
 from .purchase_invoice_flow import PURCHASE_INVOICE, InvoiceTotals, ReceiptLine
 from .transfer_flow import _Acker, _record
 from .uom import UomMap
+
+_CENT = Decimal("0.01")
+
+
+@dataclass(frozen=True)
+class InvoiceReturns:
+	"""A posted Purchase Invoice and the submitted debit notes already against it."""
+
+	grand_total: str
+	rows: int  # every invoice row, free goods included
+	billed: dict[str, str]  # invoice row name -> billed quantity, rows with a value only
+	returned: dict[str, str]  # invoice row name -> quantity already returned (positive)
+	debit_notes: tuple[str, ...]  # the (negative) grand total of each debit note
+
+
+@dataclass(frozen=True)
+class DebitNoteEffect:
+	"""What a submitted debit note did: kept as supplier credit, or taken off the document its ledger rows name."""
+
+	kept_as_credit: bool
+	against: tuple[str, ...]  # the distinct ``against_voucher`` of its Supplier ledger rows
 
 
 @dataclass(frozen=True)
@@ -61,6 +90,15 @@ class PurchaseReturnPort(PurchaseErpPort, Protocol):
 	def invoice_lines(self, name: str) -> list[InvoiceLine]: ...
 
 	def make_return(self, doctype: str, against: str, qty_by_row: dict[str, str], header: dict) -> dict: ...
+
+	def submit_debit_note(self, payload: dict, settle: Callable[[str], str | None]) -> str:
+		"""Insert and submit the debit note, off its invoice's balance where ERPNext allows it. ``settle`` gets
+		ERPNext's own grand total and answers the exact total to bring it to, or ``None`` to leave it."""
+		...
+
+	def invoice_returns(self, name: str) -> InvoiceReturns: ...
+
+	def debit_note_effect(self, name: str) -> DebitNoteEffect: ...
 
 	def invoice_totals(self, name: str) -> InvoiceTotals: ...
 
@@ -107,6 +145,31 @@ def ledger_qty_problem(expected: dict[tuple[str, str], Decimal], ledger: list[St
 			return f"no Stock Ledger Entry read back for {key[0]} at {key[1]}"
 		if got != want:
 			return f"{key[0]} at {key[1]}: ledger moved {got}, expected {want}"
+	return None
+
+
+def settled_total(history: InvoiceReturns, qty_by_row: dict[str, str], grand_total: str) -> str | None:
+	"""The exact total of the debit note that completes ``history``'s invoice, or ``None`` to keep ERPNext's own.
+
+	ERPNext rounds each return on its own, so returning everything in parts leaves cents owed. A difference larger
+	than that rounding can be (a price change made in ERPNext) stays as ERPNext computed it."""
+	for row, billed in history.billed.items():
+		done = Decimal(history.returned.get(row, "0")) + Decimal(qty_by_row.get(row, "0"))
+		if done != Decimal(billed):
+			return None
+	left = -(Decimal(history.grand_total) + sum(map(Decimal, history.debit_notes), Decimal(0)))
+	difference = abs(left - Decimal(grand_total))
+	# a cent per invoice row, and per valued row and VAT of each note (free goods add none to a note)
+	limit = _CENT * (history.rows + (len(history.debit_notes) + 1) * (len(history.billed) + 1))
+	return str(left) if left < 0 and 0 < difference <= limit else None
+
+
+def debit_note_problem(name: str, against: str, effect: DebitNoteEffect) -> str | None:
+	"""The debit note's own ledger row, not a balance: balances move, so a replay could not check them."""
+	want = name if effect.kept_as_credit else against
+	if effect.against != (want,):
+		booked = ", ".join(v or "nothing" for v in effect.against) or "nothing"
+		return f"the debit note is booked against {booked}, expected {want}"
 	return None
 
 
@@ -195,8 +258,9 @@ def post_return(
 		raise _refuse("invalid_shape", str(exc)) from exc
 	if not port.indexes_ready():
 		return acker.transient()
-	supplier = port.ensure_supplier(body.supplier)
-	plan = _plan(work_item, body, port, (supplier, stamp))
+	plan = _resolved(work_item, body, acker, port, stamp)
+	if isinstance(plan, str):
+		return plan  # refused after an earlier attempt returned the goods
 	header = _header(work_item, stamp)
 	outcome = _post_one(
 		work_item, acker, port, (PURCHASE_RECEIPT, plan.receipt, plan.receipt_rows), header, plan
@@ -205,13 +269,41 @@ def post_return(
 		return outcome  # transient, or reconciliation of the receipt return
 	ref = outcome
 	if plan.invoice is not None:
-		debit = _post_one(
-			work_item, acker, port, (PURCHASE_INVOICE, plan.invoice, plan.invoice_rows), header, plan
-		)
+		try:
+			debit = _post_one(
+				work_item, acker, port, (PURCHASE_INVOICE, plan.invoice, plan.invoice_rows), header, plan
+			)
+		except PurchaseRefused as exc:
+			return acker.reconcile(
+				ref, f"{ref.name} is posted, its debit note is not: {exc.code}: {exc.message}"
+			)
 		if isinstance(debit, str):
 			return debit
 	_record(store, work_item, ref)
 	return acker.posted(ref)
+
+
+def _resolved(
+	work_item: PostingWorkItem,
+	body: PurchaseReturnPosting,
+	acker: _Acker,
+	port: PurchaseReturnPort,
+	stamp: SiteStamp,
+) -> _Plan | str:
+	"""The plan. When an earlier attempt already returned the goods, a refusal reconciles that document instead:
+	Backend-Core is never told that nothing was posted."""
+	key = (work_item.source_system, work_item.external_id)
+	gone = [d.name for d in port.existing_documents(PURCHASE_RECEIPT, *key) if d.docstatus != 0]
+	if gone:
+		acker.created = ErpnextDocumentRef(doctype=PURCHASE_RECEIPT, name=gone[0])
+	try:
+		return _plan(work_item, body, port, (port.ensure_supplier(body.supplier), stamp))
+	except PurchaseRefused as exc:
+		if acker.created is None:
+			raise
+		return acker.reconcile(
+			acker.created, f"{gone[0]} exists, this attempt is refused: {exc.code}: {exc.message}"
+		)
 
 
 def _plan(
@@ -283,7 +375,14 @@ def _post_one(
 	action, doc, message = _existing_return(port.existing_documents(doctype, *key))
 	if action == "proceed":
 		try:
-			name = port.submit(port.make_return(doctype, against, qty_by_row, header))
+			payload = port.make_return(doctype, against, qty_by_row, header)
+			if doctype == PURCHASE_INVOICE:
+				history = port.invoice_returns(against)
+				name = port.submit_debit_note(
+					payload, lambda total: settled_total(history, qty_by_row, total)
+				)
+			else:
+				name = port.submit(payload)
 		except PurchaseDuplicateProvenance:
 			action, doc, message = _existing_return(port.existing_documents(doctype, *key))
 			if action == "proceed":
@@ -336,6 +435,9 @@ def _verified(
 			if Decimal(totals.payable) == Decimal(totals.grand_total)
 			else f"the Supplier is credited {totals.payable}, the debit note's grand total is {totals.grand_total}"
 		)
+		if not problem and Decimal(totals.grand_total) != 0:  # free goods write no Supplier ledger row
+			assert plan.invoice is not None  # a debit note exists only for a billed return
+			problem = debit_note_problem(ref.name, plan.invoice, port.debit_note_effect(ref.name))
 	if problem:
 		return acker.reconcile(ref, f"verification failed{where}: {problem}")
 	return ref

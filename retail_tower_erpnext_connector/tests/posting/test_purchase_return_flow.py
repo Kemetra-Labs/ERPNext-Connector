@@ -50,6 +50,10 @@ class _ReturnPort(_Port):
 		self.billed = [prf.InvoiceLine("pi-row-1", "pr-row-1")]
 		self.ledger = [pf.StockLedgerRow(_ITEM, _WH, "-2", "0")]
 		self.totals = pif.InvoiceTotals("-19.95", "-19.95")
+		self.history = prf.InvoiceReturns("119.70", 1, {"pi-row-1": "12"}, {}, ())
+		self.effect = prf.DebitNoteEffect(False, (_PI,))
+		self.erpnext_total = "-19.95"
+		self.settled: list[str | None] = []
 		self.made: list[tuple[str, str, dict, dict]] = []
 		self.fail_on: str | None = None
 		self.rows_of: dict[str, dict[str, str]] = {
@@ -81,6 +85,18 @@ class _ReturnPort(_Port):
 		name = _PR_RET if doctype == pf.PURCHASE_RECEIPT else _PI_RET
 		self.by_key[(doctype, _KEY)] = [_doc(name, return_against=payload["return_against"])]
 		return name
+
+	def submit_debit_note(self, payload, settle):
+		self.settled.append(settle(self.erpnext_total))
+		return self.submit(payload)
+
+	def invoice_returns(self, name):
+		assert name == _PI
+		return self.history
+
+	def debit_note_effect(self, name):
+		assert name == _PI_RET
+		return self.effect
 
 	def invoice_totals(self, name):
 		return self.totals
@@ -250,6 +266,99 @@ class TestDebitNote:
 		outcome, client = _run(port, _item(invoice=True))
 		assert outcome == "reconciliation_required"
 		assert client.last["documentRef"]["name"] == _PI_RET
+
+	def test_a_debit_note_refused_after_the_goods_left_is_reconciled_never_a_plain_refusal(self):
+		port = _ReturnPort()
+
+		def refuse(payload, settle):
+			raise pf.PurchaseRefused("closed_period", "the accounts are frozen")
+
+		port.submit_debit_note = refuse
+		outcome, client = _run(port, _item(invoice=True))
+		assert outcome == "reconciliation_required"
+		assert client.last["documentRef"] == {"doctype": "Purchase Receipt", "name": _PR_RET}
+		assert "frozen" in client.last["reason"]["message"]
+
+	@pytest.mark.parametrize(
+		"error", [pf.PurchaseRefused("supplier_conflict", "another Supplier"), ValueError("another Supplier")]
+	)
+	def test_a_replay_that_fails_on_the_supplier_after_the_goods_left_is_reconciled(self, error):
+		port = _ReturnPort()
+		port.by_key[(pf.PURCHASE_RECEIPT, _KEY)] = [_doc(_PR_RET, return_against=_PR)]
+
+		def fail(supplier):
+			raise error
+
+		port.ensure_supplier = fail
+		outcome, client = _run(port, _item(invoice=True))
+		assert outcome == "reconciliation_required"
+		assert client.last["documentRef"]["name"] == _PR_RET
+
+	@pytest.mark.parametrize("docstatus", [1, 2], ids=["submitted", "cancelled by hand"])
+	def test_a_replay_refused_after_the_goods_left_is_reconciled_on_the_goods_return(self, docstatus):
+		port = _ReturnPort()
+		port.by_key[(pf.PURCHASE_RECEIPT, _KEY)] = [_doc(_PR_RET, docstatus, return_against=_PR)]
+		port.by_key[(pif.PURCHASE_INVOICE, f"supplier_invoice:{INVOICE}")] = [_doc(_PI, 2)]
+		outcome, client = _run(port, _item(invoice=True))
+		assert outcome == "reconciliation_required" and port.made == []
+		assert client.last["documentRef"]["name"] == _PR_RET
+		assert "return_not_allowed" in client.last["reason"]["message"]
+		assert "cancelled" in client.last["reason"]["message"]
+
+
+class TestTheReturnComesOffItsInvoice:
+	"""RTV-42: the debit note lowers the invoice; when ERPNext keeps it as credit, its ledger row says so."""
+
+	@pytest.mark.parametrize(
+		"effect", [(False, (_PI,)), (True, (_PI_RET,))], ids=["off the invoice", "credit"]
+	)
+	def test_a_ledger_row_that_agrees_with_the_debit_note_is_posted(self, effect):
+		port = _ReturnPort()
+		port.effect = prf.DebitNoteEffect(*effect)
+		assert _run(port, _item(invoice=True))[0] == "posted"
+
+	@pytest.mark.parametrize(
+		"effect",
+		[(False, (_PI_RET,)), (True, (_PI,)), (False, ("ACC-PINV-OTHER",)), (False, ()), (False, ("", _PI))],
+	)
+	def test_a_ledger_row_against_the_wrong_document_is_reconciled(self, effect):
+		port = _ReturnPort()
+		port.effect = prf.DebitNoteEffect(*effect)
+		outcome, client = _run(port, _item(invoice=True))
+		assert outcome == "reconciliation_required"
+		assert client.last["documentRef"]["name"] == _PI_RET
+
+	def test_a_return_of_free_goods_has_no_supplier_ledger_row_and_is_posted(self):
+		port = _ReturnPort()
+		port.totals = pif.InvoiceTotals("0.0", "0")
+		port.effect = prf.DebitNoteEffect(False, ())
+		assert _run(port, _item(invoice=True))[0] == "posted"
+
+	@pytest.mark.parametrize(
+		"history, erpnext_total, settled",
+		[
+			(("119.70", 1, {"pi-row-1": "12"}, {}, ()), "-19.95", None),  # a part: as ERPNext computes it
+			(("119.71", 1, {"pi-row-1": "2"}, {}, ()), "-119.70", "-119.71"),  # everything, one cent off
+			(("119.70", 1, {"pi-row-1": "12.0"}, {"pi-row-1": "10.0"}, ("-9.97",) * 10), "-19.95", "-20.00"),
+			# another valued row is still billed
+			(("119.70", 2, {"pi-row-1": "2", "pi-row-2": "1"}, {}, ()), "-19.95", None),
+			# three free rows beside it: the invoice was accepted within a cent per row
+			(("119.74", 4, {"pi-row-1": "2"}, {}, ()), "-119.70", "-119.74"),
+			# free rows add no rounding to a note, however many notes there are
+			(("119.70", 11, {"pi-row-1": "2"}, {"pi-row-1": "0"}, ("-58.85",)), "-60.62", None),
+			# a price change made in ERPNext is not rounding
+			(("119.70", 1, {"pi-row-1": "2"}, {}, ("-30.00",)), "-119.70", None),
+			(("119.70", 1, {"pi-row-1": "2"}, {}, ("-119.70",)), "-19.95", None),  # nothing is left to settle
+		],
+	)
+	def test_only_the_completing_return_is_settled_and_only_by_rounding_cents(
+		self, history, erpnext_total, settled
+	):
+		port = _ReturnPort()
+		port.history = prf.InvoiceReturns(*history)
+		port.erpnext_total = erpnext_total
+		assert _run(port, _item(invoice=True))[0] == "posted"
+		assert port.settled == [settled]
 
 
 class TestShape:
