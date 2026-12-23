@@ -312,6 +312,9 @@ class ProvisioningEngine:
 				"ensure_vat",
 				{"registered": request.vat_registered, "revision_id": request.vat_revision_id},
 			)
+		# RTV-36: independent of the company template, so a site provisioned before it gets it too.
+		if not state.get("batch_items_enabled"):
+			self._gw.site_op(site, "enable_batch_items")
 
 	@staticmethod
 	def _wizard_args(request, spec: TemplateSpec) -> dict:
@@ -409,6 +412,7 @@ class ProvisioningEngine:
 			"cash tender": "cash" in state.get("tender_methods", []),
 			"posting currency": bool(state.get("posting_currency")),
 			"store maps": all(s.store_id in state["stores"] for s in request.stores),
+			"batch items": bool(state.get("batch_items_enabled")),
 			"finance reader": state.get("finance_reader_pending") == [],
 			"opening writer": state.get("opening_writer_pending") == [],
 		}

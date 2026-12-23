@@ -17,14 +17,19 @@ contract's read rule (``stock-import.yaml`` ``StockImportRequest``):
   and no serial number"), and per-serial rows would carry no extra fact. Open for the contract
   owner: a serial-and-batch Item's bundle gives one row per serial entry, so several rows can share
   one DC-4 key (voucher, detail, warehouse, Batch);
+* a DELINKED row (cancelled, batch- or serial-tracked, no bundle link: ERPNext clears it on every
+  ledger row that names a bundle it cancels, reverse rows included) is expanded from the cancelled
+  bundle it belonged to, which ERPNext keeps (:func:`match_delinked`, RTV-36). It so keeps the position,
+  Batch and quantity it had before the cancellation. When no bundle can be told for certain, the row
+  carries its own ``actual_qty`` and ``batch_no``: nothing is guessed;
 * ordered by (``creation``, ``ledgerEntryRef``, ``entryIndex``), ``creation`` and the SLE name in
   ERPNext's stored order (the source orders them in SQL, so the database collation decides);
 * at most ``maxRows`` rows strictly after ``after``; a page may end inside a ledger row.
 
 ``actualQty`` is the row's signed stock movement (``stock-import.yaml`` 1.1.0-draft, RT-1396, RT-1398):
-the ledger ``actual_qty``, except for an untracked Stock Reconciliation row (no Serial and Batch
-Bundle, no ``batch_no``), which reads the Stock Reconciliation Item its ``voucher_detail_no`` names:
-a row stored with ``actual_qty`` 0 reports ``qty - current_qty`` (ERPNext v16 records that change only
+the ledger ``actual_qty``, except for an untracked Stock Reconciliation row (an Item without batch or
+serial tracking, no Serial and Batch Bundle, no ``batch_no``), which reads the Stock Reconciliation
+Item its ``voucher_detail_no`` names: a row stored with ``actual_qty`` 0 reports ``qty - current_qty`` (ERPNext v16 records that change only
 in ``qty_after_transaction``), and a cancelled row stored with a non-zero ``actual_qty`` (the reverse
 row of a cancellation, which v16 fills with the balance before the reconciliation) reports the
 negation, ``-(qty - current_qty)``, so it pairs with its original (RT-1401). Only quantity fields
@@ -42,7 +47,7 @@ order are always on stored values.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
@@ -79,6 +84,7 @@ class RawLedgerEntry:
 	item_code: str
 	batch_no: str | None
 	serial_and_batch_bundle: str | None
+	is_tracked: bool = False  # the ledger row's own has_batch_no / has_serial_no
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,30 @@ class RawBundleEntry:
 
 	batch_no: str | None
 	qty: float
+
+
+@dataclass(frozen=True)
+class RawCancelledBundle:
+	"""One cancelled Serial and Batch Bundle: its signed total (negative = outward) and its entries."""
+
+	name: str
+	total_qty: Decimal
+	entries: tuple[RawBundleEntry, ...]
+
+
+@dataclass(frozen=True)
+class DelinkedGroup:
+	"""The delinked ledger rows and the cancelled bundles of one voucher row, warehouse and Item.
+
+	``rows`` are ALL the group's delinked rows (name, signed quantity) in (``creation``, ``name``)
+	order, whatever the page, cursor or settle cutoff being read, so a match never depends on where a
+	page ends. ``bundles`` are in (``creation``, ``name``) order. The source rounds both quantities to
+	the bundle total's precision, as ERPNext compares them.
+	"""
+
+	voucher_type: str
+	rows: tuple[tuple[str, Decimal], ...]
+	bundles: tuple[RawCancelledBundle, ...]
 
 
 @dataclass(frozen=True)
@@ -146,6 +176,14 @@ class LedgerSource(Protocol):
 		"""The entries of each bundle, in bundle order."""
 		...
 
+	def delinked_groups(self, entries: list[RawLedgerEntry]) -> list[DelinkedGroup]:
+		"""The groups the given delinked ledger rows belong to."""
+		...
+
+	def note_unmatched(self, entries: list[RawLedgerEntry]) -> None:
+		"""Delinked rows whose cancelled bundle could not be told: log them, the report goes on."""
+		...
+
 	def voucher_facts(self, vouchers: list[tuple[str, str]]) -> dict[tuple[str, str], VoucherFacts]: ...
 
 	def reconciliation_items(self, details: list[str]) -> dict[str, RawReconciliationItem]:
@@ -198,17 +236,63 @@ def _entry_qty(entry: RawBundleEntry, ledger_qty: float) -> str:
 	return f"{qty:f}" if qty != 0 else quantize_qty(0)
 
 
+def is_delinked(entry: RawLedgerEntry) -> bool:
+	"""True for a cancelled ledger row of a batch or serial Item that names no bundle."""
+	return entry.is_cancelled and entry.is_tracked and not entry.serial_and_batch_bundle
+
+
+def match_delinked(group: DelinkedGroup) -> dict[str, RawCancelledBundle]:
+	"""Each delinked ledger row's cancelled bundle, by ledger row name. Rows it cannot tell are left out.
+
+	A row's quantity is its bundle's signed total (an original) or the negation (a reverse), so rows and
+	bundles are matched per absolute quantity, all rows of one absolute quantity or none:
+
+	* One bundle, on any voucher but a Stock Reconciliation: every row is its original or its reverse.
+	  There can be more than two, because a Landed Cost Voucher reverses and re-posts a receipt with the
+	  same bundle.
+	* Otherwise one to one, by order. ERPNext posts a voucher's originals before their reverses, so the
+	  rows of one sign are the bundles of that signed total, then those of the opposite total. This tells
+	  the two bundles of a Stock Reconciliation apart when their totals are equal and opposite. A count
+	  that does not add up (a reconciliation also posts rows with no bundle) matches nothing.
+	* Several bundles of one signed total must hold the same entries, because which row had which is not
+	  known (a Product Bundle that lists one Item twice).
+	"""
+	out: dict[str, RawCancelledBundle] = {}
+	for size in {abs(qty) for _, qty in group.rows if qty != 0}:
+		rows = [(name, qty) for name, qty in group.rows if abs(qty) == size]
+		bundles = [b for b in group.bundles if abs(b.total_qty) == size]
+		if len(bundles) == 1 and group.voucher_type != STOCK_RECONCILIATION:
+			out.update((name, bundles[0]) for name, _ in rows)
+			continue
+		matched: dict[str, RawCancelledBundle] = {}
+		complete = bool(bundles)
+		for sign in (size, -size):
+			originals = [b for b in bundles if b.total_qty == sign]
+			reversed_ = [b for b in bundles if b.total_qty == -sign]
+			names = [name for name, qty in rows if qty == sign]
+			candidates = originals + reversed_
+			if len(names) != len(candidates) or len({b.entries for b in originals}) > 1:
+				complete = False
+				break
+			matched.update(zip(names, candidates, strict=True))
+		if complete:
+			out.update(matched)
+	return out
+
+
 def needs_reconciliation_item(entry: RawLedgerEntry) -> bool:
 	"""True for an untracked Stock Reconciliation ledger row whose quantity comes from its item.
 
-	Such a row has no Serial and Batch Bundle and no ``batch_no`` (a tracked row, a serial-only
-	bundle included, is read from its bundle or its own ``actual_qty``), whatever the voucher
+	Such a row is of an Item without batch or serial tracking and has no Serial and Batch Bundle and no
+	``batch_no`` (a tracked row, a serial-only bundle and a delinked row included, is read from its
+	bundle or its own ``actual_qty``), whatever the voucher
 	purpose, and is either stored with ``actual_qty`` 0, or cancelled with a non-zero ``actual_qty``
 	(the reverse row of a cancellation). Any other such row is not expected on v16 and passes
 	through with its own ``actual_qty``.
 	"""
 	return (
 		entry.voucher_type == STOCK_RECONCILIATION
+		and not entry.is_tracked
 		and not entry.serial_and_batch_bundle
 		and not entry.batch_no
 		# the stored value, as `_entry_qty` reads the ledger sign
@@ -242,7 +326,7 @@ def _reconciliation_qty(entry: RawLedgerEntry, item: RawReconciliationItem | Non
 
 def expand_entry(
 	entry: RawLedgerEntry,
-	bundle: list[RawBundleEntry],
+	bundle: Sequence[RawBundleEntry],
 	facts: VoucherFacts,
 	zone: tzinfo,
 	reconciliation: RawReconciliationItem | None = None,
@@ -294,6 +378,26 @@ def expand_entry(
 	]
 
 
+def _bundles_by_row(
+	source: LedgerSource, entries: list[RawLedgerEntry]
+) -> dict[str, Sequence[RawBundleEntry]]:
+	"""The bundle entries of each ledger row that has or, before its cancellation, had a bundle."""
+	linked = source.bundle_entries(
+		sorted({e.serial_and_batch_bundle for e in entries if e.serial_and_batch_bundle})
+	)
+	out: dict[str, Sequence[RawBundleEntry]] = {
+		e.name: linked.get(e.serial_and_batch_bundle, ()) for e in entries if e.serial_and_batch_bundle
+	}
+	delinked = [e for e in entries if is_delinked(e)]
+	if delinked:
+		for group in source.delinked_groups(delinked):
+			out.update((name, bundle.entries) for name, bundle in match_delinked(group).items())
+		unmatched = [e for e in delinked if e.actual_qty != 0 and e.name not in out]
+		if unmatched:
+			source.note_unmatched(unmatched)
+	return out
+
+
 def _iter_rows(
 	source: LedgerSource,
 	request: StockImportRequest,
@@ -315,9 +419,7 @@ def _iter_rows(
 		entries = source.read_ledger(warehouse, start=start, cutoff=cutoff, limit=chunk)
 		if not entries:
 			return
-		bundles = source.bundle_entries(
-			sorted({e.serial_and_batch_bundle for e in entries if e.serial_and_batch_bundle})
-		)
+		bundles = _bundles_by_row(source, entries)
 		facts = source.voucher_facts(sorted({(e.voucher_type, e.voucher_no) for e in entries}))
 		details = sorted(
 			{e.voucher_detail_no for e in entries if needs_reconciliation_item(e) and e.voucher_detail_no}
@@ -326,7 +428,7 @@ def _iter_rows(
 		for entry in entries:
 			rows = expand_entry(
 				entry,
-				bundles.get(entry.serial_and_batch_bundle or "", []),
+				bundles.get(entry.name, ()),
 				facts.get((entry.voucher_type, entry.voucher_no), VoucherFacts()),
 				zone,
 				items.get(entry.voucher_detail_no or ""),

@@ -30,6 +30,7 @@ from . import vat
 from .template import TemplateSpec, spec_for
 
 _SETTINGS = "Connector Settings"
+_BATCH_ITEMS = "enable_serial_and_batch_no_for_item"
 
 
 class OpError(Exception):
@@ -47,6 +48,7 @@ def run(spec: dict) -> dict:
 		"reset_admin_password": lambda a, s: reset_admin_password(),
 		"setup_wizard": lambda a, s: setup_wizard(a),
 		"apply_template": lambda a, s: apply_template(a),
+		"enable_batch_items": lambda a, s: enable_batch_items(),
 		"enable_scheduler": lambda a, s: enable_scheduler(),
 		"bootstrap_stores": lambda a, s: bootstrap_stores(a),
 		"ensure_finance_reader": lambda a, s: ensure_finance_reader(a),
@@ -106,6 +108,7 @@ def inspect() -> dict:
 	}
 	if "erpnext" in apps:
 		out["companies"] = frappe.get_all("Company", pluck="name")
+		out["batch_items_enabled"] = _batch_items_enabled()
 		out["default_company"] = frappe.db.get_single_value("Global Defaults", "default_company")
 		if len(out["companies"]) == 1:  # RT-1660: what the finance read identity still lacks
 			out["finance_reader_pending"] = [
@@ -280,6 +283,30 @@ def record_template(spec: TemplateSpec) -> None:
 	from frappe.installer import update_site_config
 
 	update_site_config("rt_template_applied", spec.key)
+
+
+def _batch_items_enabled() -> bool:
+	import frappe
+	from frappe.utils import cint
+
+	return bool(cint(frappe.db.get_single_value("Stock Settings", _BATCH_ITEMS))) and bool(
+		cint(frappe.db.get_default(_BATCH_ITEMS))
+	)
+
+
+def enable_batch_items() -> dict:
+	"""RTV-36: let the site hold batch and serial Items. ERPNext v16 ships this Stock Settings switch off
+	and then refuses such an Item. The default of the same name shows the batch fields on the Item form;
+	ERPNext's own patch (``patches/v16_0/enable_serial_batch_setting.py``) writes the same two values.
+
+	Not part of the company template: a site that already holds its template gets it on its next
+	provisioning run. It changes no Item and no stock."""
+	import frappe
+
+	frappe.db.set_single_value("Stock Settings", _BATCH_ITEMS, 1)
+	frappe.db.set_default(_BATCH_ITEMS, 1)
+	_commit()
+	return {"ok": True}
 
 
 def enable_scheduler() -> dict:

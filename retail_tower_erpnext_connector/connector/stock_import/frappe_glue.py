@@ -15,6 +15,9 @@ Reads (QUANTITY and facts only, no valuation field):
   (``creation``, ``name``) in SQL so the database collation orders and compares the names, and
   ``creation`` ≤ the settle cutoff;
 * ``Serial and Batch Entry`` of each row's ``serial_and_batch_bundle``, by ``idx``;
+* for a cancelled row of a batch or serial Item that names no bundle (RTV-36): the cancelled bundles of
+  its voucher row, warehouse and Item (``is_cancelled``; ERPNext keeps them, with their entries, after it
+  clears the ledger rows' link), and all such ledger rows of that voucher row;
 * ``Stock Reconciliation Item`` ``qty`` and ``current_qty`` (quantity fields only) for the untracked
   reconciliation rows whose ledger ``actual_qty`` ERPNext v16 stores as 0 (RT-1398);
 * the voucher's ``purpose``, ``is_return``, ``return_against``, Retail provenance
@@ -34,11 +37,20 @@ Backend-Core treats as "no reference" (a finding, never an import).
 from __future__ import annotations
 
 from datetime import datetime, tzinfo
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import frappe
 
-from .reader import LedgerStart, RawBundleEntry, RawLedgerEntry, RawReconciliationItem, VoucherFacts
+from .reader import (
+	DelinkedGroup,
+	LedgerStart,
+	RawBundleEntry,
+	RawCancelledBundle,
+	RawLedgerEntry,
+	RawReconciliationItem,
+	VoucherFacts,
+)
 
 # Site config switch (``bench --site <site> set-config``). Absent or falsy → the poller does
 # nothing. Turn it on for a site only once that environment's Backend-Core serves the
@@ -51,6 +63,7 @@ CORRECTION_REF_FIELD = "rt_correction_ref"
 _PROVENANCE_FIELDS = ("rt_source_system", "rt_external_id")
 _FACT_FIELDS = ("purpose", "is_return", "return_against")
 _IN_CHUNK = 500
+_LOGGER = "retail_tower_stock_import"  # the poller's logger
 
 _SLE_FIELDS = (
 	"name",
@@ -66,7 +79,10 @@ _SLE_FIELDS = (
 	"item_code",
 	"batch_no",
 	"serial_and_batch_bundle",
+	"has_batch_no",
+	"has_serial_no",
 )
+_GROUP_FIELDS = ("voucher_type", "voucher_no", "voucher_detail_no", "warehouse", "item_code")
 
 
 def enabled() -> bool:
@@ -130,6 +146,60 @@ class FrappeLedgerSource:
 				)
 		return out
 
+	def delinked_groups(self, entries: list[RawLedgerEntry]) -> list[DelinkedGroup]:
+		# ``voucher_detail_no`` is indexed on both DocTypes and names one voucher row; the other key
+		# fields are compared below. A row without one cannot be told from its voucher's other rows.
+		details = sorted({e.voucher_detail_no for e in entries if e.voucher_detail_no})
+		precision = frappe.get_precision("Serial and Batch Bundle", "total_qty")
+		rows: dict[tuple, list[tuple[str, Decimal]]] = {}
+		bundles: dict[tuple, list[tuple[str, Decimal]]] = {}
+		for chunk in _chunks(details):
+			for row in frappe.get_all(
+				"Stock Ledger Entry",
+				filters={
+					"voucher_detail_no": ["in", chunk],
+					"docstatus": 1,
+					"is_cancelled": 1,
+					"serial_and_batch_bundle": ["is", "not set"],
+				},
+				or_filters={"has_batch_no": 1, "has_serial_no": 1},
+				fields=["name", "actual_qty", *_GROUP_FIELDS],
+				order_by="creation asc, name asc",
+			):
+				rows.setdefault(_group_key(row), []).append(
+					(row["name"], _rounded(row["actual_qty"], precision))
+				)
+			for row in frappe.get_all(
+				"Serial and Batch Bundle",
+				# not ``docstatus`` 2: ERPNext can flag a bundle cancelled and leave it submitted
+				filters={"voucher_detail_no": ["in", chunk], "is_cancelled": 1},
+				fields=["name", "total_qty", *_GROUP_FIELDS],
+				order_by="creation asc, name asc",
+			):
+				bundles.setdefault(_group_key(row), []).append(
+					(row["name"], _rounded(row["total_qty"], precision))
+				)
+		contents = self.bundle_entries(sorted({name for group in bundles.values() for name, _ in group}))
+		return [
+			DelinkedGroup(
+				voucher_type=key[0],
+				rows=tuple(group),
+				bundles=tuple(
+					RawCancelledBundle(name, total, tuple(contents.get(name, ())))
+					for name, total in bundles.get(key, ())
+				),
+			)
+			for key, group in rows.items()
+		]
+
+	def note_unmatched(self, entries: list[RawLedgerEntry]) -> None:
+		frappe.logger(_LOGGER).warning(
+			{
+				"event": "stock_import.read.cancelled_bundle_unmatched",
+				"ledgerEntries": [e.name for e in entries],
+			}
+		)
+
 	def reconciliation_items(self, details: list[str]) -> dict[str, RawReconciliationItem]:
 		out: dict[str, RawReconciliationItem] = {}
 		for chunk in _chunks(details):
@@ -164,6 +234,15 @@ class FrappeLedgerSource:
 		return out
 
 
+def _group_key(row) -> tuple:
+	return tuple(row[f] for f in _GROUP_FIELDS)
+
+
+def _rounded(value, precision: int) -> Decimal:
+	"""A stored quantity at the precision ERPNext compares ledger rows and bundles with."""
+	return Decimal(str(frappe.utils.flt(value, precision)))
+
+
 def _facts(row) -> VoucherFacts:
 	return VoucherFacts(
 		purpose=_text(row.get("purpose")),
@@ -194,6 +273,7 @@ def _raw_entry(row) -> RawLedgerEntry:
 		item_code=row["item_code"],
 		batch_no=_text(row.get("batch_no")),
 		serial_and_batch_bundle=_text(row.get("serial_and_batch_bundle")),
+		is_tracked=bool(row.get("has_batch_no") or row.get("has_serial_no")),
 	)
 
 

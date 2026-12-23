@@ -17,6 +17,7 @@ import importlib
 import sys
 import types
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
@@ -542,6 +543,59 @@ def test_bundle_entries_keep_bundle_order(frappe_stub):
 	]
 	out = glue.FrappeLedgerSource().bundle_entries(["SBB-1"])
 	assert [(e.batch_no, e.qty) for e in out["SBB-1"]] == [("B1", -2.0), ("B2", -1.0)]
+
+
+def test_delinked_groups_read_cancelled_bundles_and_rows_by_voucher_row(frappe_stub, monkeypatch):
+	"""RTV-36: grouped by voucher row, warehouse and Item, rounded to the bundle total's precision."""
+	glue = importlib.import_module(_GLUE)
+	key = {
+		"voucher_type": "Purchase Receipt",
+		"voucher_no": "PR-1",
+		"voucher_detail_no": "d1",
+		"warehouse": "A",
+		"item_code": "I",
+	}
+	rows = {
+		"Stock Ledger Entry": [
+			{**key, "name": "S1", "actual_qty": 5.0000000001},
+			{**key, "name": "S2", "actual_qty": 2, "warehouse": "B"},
+			{**key, "name": "S3", "actual_qty": -5},
+		],
+		"Serial and Batch Bundle": [{**key, "name": "SBB-1", "total_qty": 5}],
+		"Serial and Batch Entry": [{"parent": "SBB-1", "idx": 1, "batch_no": "B1", "qty": 5}],
+	}
+	asked = {}
+
+	def _get_all(doctype, **kw):
+		asked[doctype] = kw
+		return rows[doctype]
+
+	frappe_stub.get_all = _get_all
+	monkeypatch.setattr(frappe_stub, "get_precision", lambda doctype, field: 3, raising=False)
+	utils = types.SimpleNamespace(flt=lambda value, precision: round(float(value), precision))
+	monkeypatch.setattr(frappe_stub, "utils", utils, raising=False)
+	entry = glue._raw_entry(
+		{
+			**key,
+			"name": "S1",
+			"creation": None,
+			"posting_date": None,
+			"posting_time": None,
+			"is_cancelled": 1,
+			"actual_qty": 5,
+			"stock_uom": "Nos",
+			"has_batch_no": 1,
+		}
+	)
+	assert entry.is_tracked is True
+	first, second = glue.FrappeLedgerSource().delinked_groups([entry])
+	assert first.rows == (("S1", Decimal("5.0")), ("S3", Decimal("-5.0")))
+	assert [(b.name, b.total_qty, len(b.entries)) for b in first.bundles] == [("SBB-1", Decimal("5.0"), 1)]
+	assert (second.rows, second.bundles) == ((("S2", Decimal("2.0")),), ())
+	assert asked["Serial and Batch Bundle"]["filters"] == {
+		"voucher_detail_no": ["in", ["d1"]],
+		"is_cancelled": 1,
+	}
 
 
 def test_reconciliation_items_read_quantity_fields_only_and_keep_a_blank_qty(frappe_stub):

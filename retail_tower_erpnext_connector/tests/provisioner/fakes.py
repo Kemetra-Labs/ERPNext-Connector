@@ -564,6 +564,7 @@ class FakeGateway:
 	# Operations whose only effect is one flag on the site.
 	_FLAG_OPS: ClassVar[dict[str, str]] = {
 		"reset_admin_password": "admin_reset",
+		"enable_batch_items": "batch_items",
 		"enable_scheduler": "scheduler",
 		"ensure_finance_reader": "finance_reader",
 		"ensure_opening_writer": "opening_writer",
@@ -666,6 +667,7 @@ class FakeGateway:
 			"companies": list(s["companies"]),
 			"default_company": s["default_company"],
 			"template": s["template"],
+			"batch_items_enabled": bool(s.get("batch_items")),
 			"scheduler_enabled": s["scheduler"],
 			"credential_id": s["credential_id"],
 			"registration_id": s.get("registration_id"),

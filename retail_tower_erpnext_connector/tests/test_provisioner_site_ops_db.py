@@ -102,6 +102,31 @@ class TestProvisionerSiteOps(unittest.TestCase):
 		self.assertEqual(frappe.db.count("Customer", {"customer_name": "Retail Walk-in"}), 1)
 		self.assertEqual(frappe.db.get_singles_dict("Global Defaults"), self.global_defaults)
 
+	def test_a_site_refuses_a_batch_item_until_the_switch_is_on(self):
+		"""RTV-36: ERPNext v16 ships the switch off."""
+		frappe.db.set_single_value("Stock Settings", "enable_serial_and_batch_no_for_item", 0)
+		frappe.db.set_default("enable_serial_and_batch_no_for_item", 0)
+		self.assertFalse(self.ops.inspect()["batch_items_enabled"])
+
+		def insert_batch_item():
+			return frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": "RTV36-BATCH-ITEM",
+					"item_name": "RTV36-BATCH-ITEM",
+					"item_group": frappe.db.get_value("Item Group", {"is_group": 0}),
+					"stock_uom": "Nos",
+					"is_stock_item": 1,
+					"has_batch_no": 1,
+				}
+			).insert(set_name="RTV36-BATCH-ITEM")
+
+		with self.assertRaises(frappe.ValidationError):
+			insert_batch_item()
+		self.ops.enable_batch_items()
+		self.assertTrue(self.ops.inspect()["batch_items_enabled"])
+		self.assertTrue(insert_batch_item().has_batch_no)
+
 	def test_stores_get_warehouses_and_maps_and_a_rerun_changes_nothing(self):
 		self.ops.apply_template({**TEMPLATE_ARGS, **self._args()})
 		args = self._args(

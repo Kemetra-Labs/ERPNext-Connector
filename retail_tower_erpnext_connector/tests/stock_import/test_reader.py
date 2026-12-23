@@ -50,7 +50,15 @@ _ROW_KEYS = {
 
 class FakeSource:
 	def __init__(
-		self, entries=(), bundles=None, facts=None, warehouses=(_WH,), now=_NOW, zone=_ZONE, items=None
+		self,
+		entries=(),
+		bundles=None,
+		facts=None,
+		warehouses=(_WH,),
+		now=_NOW,
+		zone=_ZONE,
+		items=None,
+		groups=(),
 	):
 		self.entries = list(entries)
 		self.bundles = bundles or {}
@@ -61,6 +69,9 @@ class FakeSource:
 		self.items = items or {}
 		self.reads = []
 		self.item_reads = []
+		self.groups = list(groups)
+		self.delinked_reads = []
+		self.unmatched = []
 
 	def warehouse_exists(self, warehouse):
 		return warehouse in self.warehouses
@@ -97,6 +108,14 @@ class FakeSource:
 	def voucher_facts(self, vouchers):
 		return {v: self.facts[v] for v in vouchers if v in self.facts}
 
+	def delinked_groups(self, entries):
+		names = {e.name for e in entries}
+		self.delinked_reads.append(sorted(names))
+		return [g for g in self.groups if names & {name for name, _ in g.rows}]
+
+	def note_unmatched(self, entries):
+		self.unmatched.extend(e.name for e in entries)
+
 	def reconciliation_items(self, details):
 		self.item_reads.append(list(details))
 		return {d: self.items[d] for d in details if d in self.items}
@@ -119,6 +138,7 @@ def sle(name, creation, *, vt="Purchase Receipt", vno="PR-1", detail="d1", qty=1
 			item_code=item,
 			batch_no=kw.pop("batch_no", None),
 			serial_and_batch_bundle=kw.pop("bundle", None),
+			is_tracked=kw.pop("is_tracked", False),
 		),
 	)
 
@@ -662,3 +682,135 @@ def test_reverse_row_without_its_item_fails_closed():
 	src = FakeSource([reco_sle("SLE-REV", at(2), qty=10, is_cancelled=True)], items={})
 	with pytest.raises(r.StockImportReadError):
 		report(src)
+
+
+# --- RTV-36: a cancelled batch row whose bundle link ERPNext cleared ----------------------------------
+
+
+def cancelled_bundle(name, total, *entries):
+	return r.RawCancelledBundle(name, Decimal(total), tuple(r.RawBundleEntry(b, q) for b, q in entries))
+
+
+def group(rows, *bundles, vt="Purchase Receipt"):
+	return r.DelinkedGroup(vt, tuple((name, Decimal(q)) for name, q in rows), bundles)
+
+
+def matched(g):
+	return {name: b.name for name, b in r.match_delinked(g).items()}
+
+
+def delinked(name, creation, **kw):
+	return sle(name, creation, is_cancelled=True, is_tracked=True, **kw)
+
+
+def facts_of(rep):
+	return [
+		(x["ledgerEntryRef"], x["entryIndex"], (x["erpnextBatchRef"] or {}).get("name"), x["actualQty"])
+		for x in wire_rows(rep)
+	]
+
+
+_MIXED = cancelled_bundle("SBB-1", 5, ("B1", 3.0), ("B2", 2.0))
+_PAIR = [delinked("SLE-1", at(1), qty=5), delinked("SLE-2", at(2), qty=-5)]
+
+
+def test_cancelled_receipt_of_several_batches_keeps_its_batches_on_both_rows():
+	src = FakeSource(_PAIR, groups=[group([("SLE-1", 5), ("SLE-2", -5)], _MIXED)])
+	assert facts_of(report(src)) == [
+		("SLE-1", 0, "B1", "3.000000"),
+		("SLE-1", 1, "B2", "2.000000"),
+		("SLE-2", 0, "B1", "-3.000000"),
+		("SLE-2", 1, "B2", "-2.000000"),
+	]
+	assert src.unmatched == []
+
+
+def test_a_page_that_ended_inside_the_row_before_its_cancellation_continues_at_the_next_entry():
+	src = FakeSource(_PAIR, groups=[group([("SLE-1", 5), ("SLE-2", -5)], _MIXED)])
+	after = LedgerKey(r.render_creation(at(1), _ZONE), "SLE-1", 0)
+	assert [x[:3] for x in facts_of(report(src, request(after=after)))] == [
+		("SLE-1", 1, "B2"),
+		("SLE-2", 0, "B1"),
+		("SLE-2", 1, "B2"),
+	]
+
+
+def test_an_unmatched_row_keeps_its_own_quantity_and_batch_and_is_noted():
+	rows = [
+		delinked("SLE-1", at(1), qty=5),
+		delinked("SLE-2", at(2), qty=-5, batch_no="B1"),
+	]
+	src = FakeSource(rows, groups=[group([("SLE-1", 5), ("SLE-2", -5)])])
+	assert facts_of(report(src)) == [("SLE-1", 0, None, "5.000000"), ("SLE-2", 0, "B1", "-5.000000")]
+	assert src.unmatched == ["SLE-1", "SLE-2"]
+
+
+def test_only_cancelled_tracked_rows_without_a_bundle_are_looked_up():
+	src = FakeSource(
+		[
+			sle("LIVE", at(1), is_tracked=True, batch_no="B1"),
+			sle("LINKED", at(2), is_tracked=True, is_cancelled=True, bundle="SBB-1"),
+			sle("UNTRACKED", at(3), is_cancelled=True),
+		],
+		bundles={"SBB-1": [r.RawBundleEntry("B1", 10.0)]},
+	)
+	report(src)
+	assert src.delinked_reads == []
+
+
+def test_a_tracked_reconciliation_row_is_never_read_as_an_untracked_item():
+	src = FakeSource(
+		[reco_sle("SLE-1", at(1), qty=-3, is_cancelled=True, is_tracked=True)],
+		items={"sri-1": r.RawReconciliationItem(qty=2, current_qty=3)},
+	)
+	assert [x["actualQty"] for x in wire_rows(report(src))] == ["-3.000000"]
+	assert src.item_reads == []
+
+
+def test_landed_cost_reposts_share_the_one_bundle():
+	rows = [("S1", 5), ("S2", -5), ("S3", 5), ("S4", -5)]
+	assert matched(group(rows, _MIXED)) == dict.fromkeys(("S1", "S2", "S3", "S4"), "SBB-1")
+
+
+def test_equal_and_opposite_reconciliation_bundles_are_told_apart_by_order():
+	out = cancelled_bundle("OUT", -18, ("B1", -10.0), ("B2", -8.0))
+	in_ = cancelled_bundle("IN", 18, ("B1", 12.0), ("B2", 6.0))
+	rows = [("S1", -18), ("S2", 18), ("S3", -18), ("S4", 18)]
+	want = {"S1": "OUT", "S2": "IN", "S3": "IN", "S4": "OUT"}
+	assert matched(group(rows, out, in_, vt=_RECO)) == want
+	assert matched(group(rows, in_, out, vt=_RECO)) == want
+
+
+def test_reconciliation_rows_of_different_totals_match_by_total():
+	bundles = (cancelled_bundle("OUT", -10, ("B1", -10.0)), cancelled_bundle("IN", 12, ("B1", 12.0)))
+	rows = [("S1", -10), ("S2", 12), ("S3", -12), ("S4", 10)]
+	assert matched(group(rows, *bundles, vt=_RECO)) == {"S1": "OUT", "S2": "IN", "S3": "IN", "S4": "OUT"}
+
+
+@pytest.mark.parametrize(
+	("rows", "bundles", "vt"),
+	[
+		([("S1", 5), ("S2", -5)], (), "Purchase Receipt"),
+		([("S1", 5), ("S2", -5)], (cancelled_bundle("X", 4, ("B1", 4.0)),), "Purchase Receipt"),
+		# a reconciliation row posted with no bundle beside one that had a bundle
+		([("S1", 5), ("S2", 5), ("S3", -5)], (_MIXED,), _RECO),
+		# one sign adds up, the other does not: neither is matched
+		([("S1", 5), ("S2", -5), ("S3", -5)], (_MIXED,), _RECO),
+		# two bundles of one total with different numbers of entries
+		(
+			[("S1", 5), ("S2", 5), ("S3", -5), ("S4", -5)],
+			(_MIXED, cancelled_bundle("SBB-2", 5, ("B1", 5.0))),
+			"Delivery Note",
+		),
+		# two bundles of one total with different Batches: which row had which is not known
+		(
+			[("S1", -5), ("S2", -5), ("S3", 5), ("S4", 5)],
+			(cancelled_bundle("P2", -5, ("B2", -5.0)), cancelled_bundle("P1", -5, ("B1", -5.0))),
+			"Delivery Note",
+		),
+		([("S1", 0)], (cancelled_bundle("Z", 0),), _RECO),
+	],
+	ids=["no-bundle", "other-total", "row-without-bundle", "half", "entry-count", "other-batch", "zero"],
+)
+def test_nothing_is_matched_unless_every_row_of_that_quantity_adds_up(rows, bundles, vt):
+	assert matched(group(rows, *bundles, vt=vt)) == {}
