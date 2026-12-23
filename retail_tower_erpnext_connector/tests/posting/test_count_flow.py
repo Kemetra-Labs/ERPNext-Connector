@@ -106,6 +106,8 @@ class _Port:
 		self.submit_error: Exception | None = None
 		self.submit_races = False
 		self.submitted: list[dict] = []
+		self.recalculation: cf.CostRecalculation | None = None
+		self.recalculations_started = 0
 		self.committed = 0
 		self.read_back_override: list[cf.LineReadBack] | None = None
 
@@ -127,6 +129,12 @@ class _Port:
 	def balance_at(self, item, warehouse, stamp):
 		quantity, rate = self.balances.get((item, warehouse), Decimal(0)), self.rates.get(item, Decimal(5))
 		return cf.LedgerBalance(quantity, rate, quantity * rate)
+
+	def cost_recalculation(self, stamp, item_codes):
+		return self.recalculation
+
+	def start_cost_recalculation(self):
+		self.recalculations_started += 1
 
 	def submit(self, payload):
 		if self.submit_error:
@@ -365,8 +373,6 @@ class TestCost:
 			cf.LedgerBalance(Decimal(3), Decimal(0), Decimal("0.5")),  # a value but no rate
 			# value is booked, but not on the last row
 			cf.LedgerBalance(Decimal(12), Decimal(0), Decimal(0), Decimal(120)),
-			# its repost is waiting, and the booked values cancel out
-			cf.LedgerBalance(Decimal(15), recalculating=True),
 		],
 	)
 	def test_a_line_without_a_known_cost_is_refused_alone_with_its_reason(self, balance):
@@ -406,6 +412,50 @@ class TestCost:
 		port.balances = {(_PAIR, _WH): Decimal(8), (_ITEM2, _WH): Decimal(0)}
 		_, client, _, _ = _run(port=port)
 		assert _ack(client)["lines"][0]["refusal"]["code"] == "provenance_conflict"
+
+
+class TestCostRecalculation:
+	"""RTV-55: a count posted before ERPNext corrects a cost books the correction as a false loss."""
+
+	_WAITING = cf.CostRecalculation("RIV-1", failed=False)
+	_FAILED = cf.CostRecalculation("RIV-2", failed=True)
+
+	def test_a_waiting_recalculation_is_started_and_the_count_posts_on_a_later_offer(self):
+		port = _Port()
+		port.recalculation = self._WAITING
+		outcome, client, _, _ = _run(port=port)
+		assert (outcome, port.submitted, port.recalculations_started) == ("failed_transient", [], 1)
+		assert _ack(client)["outcome"] == "failed_transient"
+		port.recalculation = None
+		outcome, _, _, _ = _run(port=port)
+		assert (outcome, len(port.submitted), port.recalculations_started) == ("posted", 1, 1)
+
+	def test_a_failed_recalculation_refuses_the_count_with_its_name(self):
+		port = _Port()
+		port.recalculation = self._FAILED
+		outcome, client, _, _ = _run(port=port)
+		assert (outcome, port.submitted, port.recalculations_started) == ("permanently_rejected", [], 0)
+		reason = _ack(client)["reason"]
+		assert reason["category"] == "other" and "RIV-2" in reason["message"]
+
+	def test_a_line_that_looks_costless_waits_instead_of_being_refused(self):
+		port = _Port()
+		port.balance_at = lambda *_: cf.LedgerBalance(Decimal(12), booked_value=Decimal(120))
+		port.recalculation = self._WAITING
+		assert _run(_item([_line_wire(1, _PAIR, "13")]), port)[0] == "failed_transient"
+
+	def test_a_chunk_that_needs_no_cost_does_not_wait(self):
+		port = _Port()
+		port.recalculation = self._WAITING
+		assert _run(_item([_line_wire(1, _PAIR, "10")]), port)[0] == "verified_noop"
+		port.facts = {}
+		assert _run(port=port)[0] == "permanently_rejected"
+
+	def test_a_posted_count_is_echoed_while_a_recalculation_waits(self):
+		port = _Port()
+		port.docs, port.recalculation = [_doc()], self._WAITING
+		assert _run(port=port)[0] == "posted"
+		assert port.submitted == []
 
 
 class TestDraftAwareIdempotency:

@@ -22,6 +22,10 @@ What the leg guarantees (RT-292 comments 17219/17223/17224, Confluence 78938114 
     count-up of an Item with no stock history and an Item whose cost ERPNext does not know are refused
     per line with a typed refusal, and the other lines still post (G6-2);
   - a zero cost is accepted only for stock ERPNext itself holds at zero (RTV-49), never for a missing one;
+  - a count is not posted while ERPNext is still recalculating costs up to its cut (RTV-55): it would fix the old
+    cost, and the correction would then be booked as a loss that did not happen. ERPNext's own job is started and
+    the chunk is ``failed_transient``; Backend-Core's retry budget ends the wait. A recalculation that failed
+    needs a person, so the chunk is refused at once with its name;
   - lines already at their target are a verified no-op: no document, an explicit ``verified_noop``
     ack with the per-line evidence, never a fabricated ``documentRef``;
   - after the write the Stock Ledger ``qty_after`` of every posted row must equal the target and the
@@ -99,18 +103,24 @@ class LedgerBalance:
 	valuation_rate: Decimal = Decimal(0)
 	stock_value: Decimal = Decimal(0)
 	booked_value: Decimal = Decimal(0)  # the sum of every value movement up to the stamp
-	recalculating: bool = False  # a repost is waiting or failed, so the rate may be stale
 
 	@property
 	def held_at_zero_cost(self) -> bool:
 		"""There is stock, and ERPNext values it at exactly zero (free goods).
 
-		After a back-dated movement ERPNext corrects later rows' quantity at once, but their rate and value only
-		when its repost job runs. Until then a costed item can show a zero, so a waiting repost, or any booked
-		value, means the zero is not trusted.
+		Any booked value means the zero is not trusted. A zero that a waiting repost may still change never gets
+		here: the whole chunk waits (``_recalculation_first``).
 		With nothing left on hand there is no stock to value, so free and unknown cannot be told apart."""
 		costed = self.valuation_rate or self.stock_value or self.booked_value
-		return self.quantity > 0 and not costed and not self.recalculating
+		return self.quantity > 0 and not costed
+
+
+@dataclass(frozen=True)
+class CostRecalculation:
+	"""An unfinished ERPNext ``Repost Item Valuation`` dated before the count stamp."""
+
+	name: str
+	failed: bool  # ERPNext does not retry a failed one: a person restarts or cancels it
 
 
 @dataclass(frozen=True)
@@ -157,6 +167,10 @@ class CountErpPort(Protocol):
 	def existing_documents(self, source_system: str, external_id: str) -> list[ExistingCount]: ...
 
 	def balance_at(self, item_code: str, warehouse: str, stamp: SiteStamp) -> LedgerBalance: ...
+
+	def cost_recalculation(self, stamp: SiteStamp, item_codes: set[str]) -> CostRecalculation | None: ...
+
+	def start_cost_recalculation(self) -> None: ...
 
 	def submit(self, payload: dict) -> str: ...
 
@@ -260,7 +274,7 @@ def cost_refusal(line: CountPostingLine, balance: LedgerBalance) -> CountRefusal
 		return None
 	return refusal(
 		"no_valuation_history",
-		f"ERPNext has no cost for {line.item_code!r} at {line.warehouse!r}, or is still recalculating costs",
+		f"ERPNext has no cost for {line.item_code!r} at {line.warehouse!r}",
 		line.line_seq,
 	)
 
@@ -556,6 +570,27 @@ def _post(
 	return _decide(work_item, acker, store, port, (count, stamp, plan, company))
 
 
+def _recalculation_first(
+	acker: _Acker, port: CountErpPort, stamp: SiteStamp, plan: _Plan, items: set[str]
+) -> str | None:
+	"""RTV-55: the outcome of a chunk that cannot trust ERPNext's costs yet, or ``None`` to go on.
+
+	Only a chunk that depends on a cost waits: one with a line to post, or refused for want of a cost."""
+	if not plan.to_post and all(r.code != "no_valuation_history" for r in plan.refused.values()):
+		return None
+	recalculation = port.cost_recalculation(stamp, items)
+	if recalculation is None:
+		return None
+	if recalculation.failed:
+		return acker.rejected(
+			"other",
+			f"ERPNext could not finish recalculating costs ({recalculation.name}). A person must restart or "
+			"cancel it in ERPNext",
+		)
+	port.start_cost_recalculation()
+	return acker.transient()
+
+
 def _decide(
 	work_item: PostingWorkItem,
 	acker: _Acker,
@@ -569,6 +604,9 @@ def _decide(
 	decision = classify_existing(docs, stamp, accepted)
 	if decision.action != "proceed":
 		return _existing(work_item, acker, store, port, decision, plan)
+	held = _recalculation_first(acker, port, stamp, plan, {line.item_code for line in count.lines})
+	if held:
+		return held
 	if not accepted:
 		return _all_refused(acker, plan)
 	if not plan.to_post:

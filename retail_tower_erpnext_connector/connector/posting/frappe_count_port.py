@@ -25,8 +25,10 @@ from decimal import Decimal
 import frappe
 
 from ..schema import index_present
+from ..text import scrub
 from .count_flow import (
 	STOCK_RECONCILIATION,
+	CostRecalculation,
 	CountDuplicateProvenance,
 	CountRefused,
 	CountTransient,
@@ -195,21 +197,86 @@ class FrappeCountPort:
 		booked = Decimal(
 			str(get_stock_value_difference(item_code, warehouse, stamp.posting_date, stamp.posting_time))
 		)
-		return LedgerBalance(quantity, rate, value, round(booked, 6), self._recalculating(stamp))
+		return LedgerBalance(quantity, rate, value, round(booked, 6))
 
-	def _recalculating(self, stamp: SiteStamp) -> bool:
-		"""An unfinished repost up to the stamp. Any Item's counts: a repost of one Item can reprice another (a
-		repack). ERPNext's own ``check_pending_reposting`` leaves out failed reposts."""
-		return bool(
-			frappe.db.exists(
-				"Repost Item Valuation",
-				{
-					"docstatus": 1,
-					"status": ["in", ["Queued", "In Progress", "Failed"]],
-					"posting_date": ["<=", stamp.posting_date],
-				},
+	@_reads
+	def cost_recalculation(self, stamp: SiteStamp, item_codes: set[str]) -> CostRecalculation | None:
+		"""An unfinished repost dated before the stamp; a failed one only if it can reach ``item_codes``.
+
+		A waiting one of any Item counts, because a repost of one Item can reprice another (a repack) and it is
+		over soon. One dated at the stamp is an earlier chunk of the same count, and one dated later, as sales of
+		the same day often are, or of accounting entries only, changes no cost before the stamp. ERPNext's own
+		``check_pending_reposting`` leaves out failed reposts and compares dates only."""
+		unfinished = frappe.get_all(
+			"Repost Item Valuation",
+			filters={
+				"docstatus": 1,
+				"status": ["in", ["Queued", "In Progress", "Failed"]],
+				"repost_only_accounting_ledgers": 0,
+				"posting_date": ["<=", stamp.posting_date],
+			},
+			fields=[
+				"name",
+				"status",
+				"posting_date",
+				"posting_time",
+				"item_code",
+				"voucher_type",
+				"voucher_no",
+			],
+			order_by="posting_date asc, creation asc",
+		)
+		cut = (stamp.posting_date, stamp.posting_time)
+		before = [r for r in unfinished if (str(r["posting_date"]), format_time(r["posting_time"])) < cut]
+		for row in before:
+			if row["status"] == "Failed" and self._can_reprice(row, item_codes):
+				return CostRecalculation(row["name"], failed=True)
+		waiting = next((r for r in before if r["status"] != "Failed"), None)
+		return CostRecalculation(waiting["name"], failed=False) if waiting else None
+
+	def _can_reprice(self, repost: dict, item_codes: set[str]) -> bool:
+		"""The repost is of a counted Item, or of one that was made into another Item (repack, manufacture)."""
+		own = (
+			{repost["item_code"]}
+			if repost["item_code"]
+			else set(
+				frappe.get_all(
+					"Stock Ledger Entry",
+					filters={"voucher_type": repost["voucher_type"], "voucher_no": repost["voucher_no"]},
+					pluck="item_code",
+				)
 			)
 		)
+		if own & item_codes:
+			return True
+		used_in = frappe.get_all(
+			"Stock Entry Detail",
+			filters={"item_code": ["in", list(own)], "docstatus": 1, "s_warehouse": ["is", "set"]},
+			pluck="parent",
+			distinct=True,
+		)
+		return bool(
+			used_in
+			and frappe.db.exists(
+				"Stock Entry Detail", {"parent": ["in", used_in], "is_finished_item": 1, "docstatus": 1}
+			)
+		)
+
+	def start_cost_recalculation(self) -> None:
+		"""Queue ERPNext's own repost job now: it runs hourly, and Backend-Core stops retrying after minutes.
+
+		ERPNext keeps its configured time slot and never queues the job twice. Best effort: the chunk is retried
+		either way."""
+		from erpnext.stock.doctype.repost_item_valuation.repost_item_valuation import (
+			execute_repost_item_valuation,
+		)
+
+		try:
+			execute_repost_item_valuation()
+		except Exception as exc:
+			frappe.logger("retail_tower_posting").warning(
+				{"event": "posting.count.recalculation_not_started", "reason": scrub(str(exc))}
+			)
 
 	def submit(self, payload: dict) -> str:
 		"""Insert and submit one Stock Reconciliation as a unit; any failure rolls it back (RT-48 style)."""
