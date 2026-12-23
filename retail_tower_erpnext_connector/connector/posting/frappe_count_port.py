@@ -32,6 +32,7 @@ from .count_flow import (
 	CountTransient,
 	ExistingCount,
 	ItemFacts,
+	LedgerBalance,
 	LineReadBack,
 	SiteStamp,
 )
@@ -174,8 +175,8 @@ class FrappeCountPort:
 		return rows[0]["content"] if rows else None
 
 	@_reads
-	def balance_at(self, item_code: str, warehouse: str, stamp: SiteStamp) -> Decimal:
-		from erpnext.stock.stock_ledger import get_previous_sle
+	def balance_at(self, item_code: str, warehouse: str, stamp: SiteStamp) -> LedgerBalance:
+		from erpnext.stock.stock_ledger import get_previous_sle, get_stock_value_difference
 
 		sle = get_previous_sle(
 			{
@@ -185,7 +186,30 @@ class FrappeCountPort:
 				"posting_time": stamp.posting_time,
 			}
 		)
-		return Decimal(str((sle or {}).get("qty_after_transaction") or 0))
+		quantity, rate, value = (
+			Decimal(str((sle or {}).get(field) or 0))
+			for field in ("qty_after_transaction", "valuation_rate", "stock_value")
+		)
+		if quantity <= 0 or rate != 0:  # the rest is read only to decide whether a zero can be trusted
+			return LedgerBalance(quantity, rate, value)
+		booked = Decimal(
+			str(get_stock_value_difference(item_code, warehouse, stamp.posting_date, stamp.posting_time))
+		)
+		return LedgerBalance(quantity, rate, value, round(booked, 6), self._recalculating(stamp))
+
+	def _recalculating(self, stamp: SiteStamp) -> bool:
+		"""An unfinished repost up to the stamp. Any Item's counts: a repost of one Item can reprice another (a
+		repack). ERPNext's own ``check_pending_reposting`` leaves out failed reposts."""
+		return bool(
+			frappe.db.exists(
+				"Repost Item Valuation",
+				{
+					"docstatus": 1,
+					"status": ["in", ["Queued", "In Progress", "Failed"]],
+					"posting_date": ["<=", stamp.posting_date],
+				},
+			)
+		)
 
 	def submit(self, payload: dict) -> str:
 		"""Insert and submit one Stock Reconciliation as a unit; any failure rolls it back (RT-48 style)."""

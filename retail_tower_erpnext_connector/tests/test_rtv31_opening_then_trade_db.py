@@ -11,7 +11,8 @@ the Connector's own work items (``frappe_glue.post_work_item``, as the poller se
 * opening stock, then a count increase: the extra units enter at the opening price against the Company's stock
   adjustment account, never against Temporary Opening, and the next sale is still costed at the opening price;
 * the same after the opening stock was sold out;
-* an Item opened at a confirmed zero cost sells at zero cost.
+* an Item opened at a confirmed zero cost sells at zero cost, and its count posts at zero cost in one document with
+  ordinary Items; a line whose cost ERPNext does not know is refused alone (RTV-49).
 
 Isolation as in ``test_vat_posting_db``: the test transaction with ``frappe.db.commit`` patched to a no-op, rolled
 back in cleanup. Runs only on a bench (``bench --site <site> run-tests``); without a connected site it skips.
@@ -253,7 +254,7 @@ class TestTradingOnOpeningStockOnBench(unittest.TestCase):
 		}
 		return self._post("inventory_count", f"count:{session}", body, business_date=business_date)
 
-	def _receive(self, quantity, rate, business_date):
+	def _receive(self, quantity, rate, business_date, code=ITEM):
 		doc = frappe.get_doc(
 			{
 				"doctype": "Stock Entry",
@@ -263,7 +264,13 @@ class TestTradingOnOpeningStockOnBench(unittest.TestCase):
 				"posting_date": business_date,
 				"posting_time": "08:00:00",
 				"items": [
-					{"item_code": ITEM, "qty": quantity, "t_warehouse": self.warehouse, "basic_rate": rate}
+					{
+						"item_code": code,
+						"qty": quantity,
+						"t_warehouse": self.warehouse,
+						"basic_rate": rate,
+						"allow_zero_valuation_rate": int(rate == 0),
+					}
 				],
 			}
 		)
@@ -352,3 +359,121 @@ class TestTradingOnOpeningStockOnBench(unittest.TestCase):
 		self.assertEqual(self._gl(ack["documentRef"]["name"])[self.adjustment], Decimal("-25"))
 		self.assertEqual(self._bin(ITEM), (Decimal(2), Decimal("25"), Decimal("12.5")))
 		self._assert_only_the_opening_moved_temporary_opening("37.5")
+
+	def test_a_count_of_an_item_opened_at_zero_cost_posts_and_does_not_stop_the_other_items(self):
+		"""RTV-49: up, down and to zero, always in one document with an ordinary item."""
+		for number, (counted, ordinary) in enumerate((("12", "42"), ("8", "41"), ("0", "40")), start=1):
+			if number == 1:
+				self._open((FREE, "10", "0"), (ITEM, "40", "12.5"))
+			outcome, ack = self._count(
+				number, (FREE, counted), (ITEM, ordinary), business_date=f"2026-06-1{number}"
+			)
+			self.assertEqual(outcome, "posted", ack)
+			self.assertEqual([line["result"] for line in ack["lines"]], ["adjusted", "adjusted"])
+			self.assertEqual(self._bin(FREE)[:2], (Decimal(counted), Decimal(0)))
+			self.assertEqual(self._bin(ITEM)[:2], (Decimal(ordinary), Decimal(ordinary) * Decimal("12.5")))
+		self._assert_only_the_opening_moved_temporary_opening("500")
+
+	def test_a_count_line_without_a_known_cost_is_refused_alone(self):
+		"""The free stock is sold out, so ERPNext no longer holds any at zero: that line alone is refused."""
+		self._open((FREE, "2", "0"), (ITEM, "40", "12.5"))
+		self._sell(1, FREE, "2")
+		outcome, ack = self._count(1, (FREE, "3"), (ITEM, "42"))
+		self.assertEqual(outcome, "posted", ack)
+		refused, posted = ack["lines"]
+		self.assertEqual(
+			(refused["result"], refused["refusal"]["code"]), ("rejected", "no_valuation_history")
+		)
+		self.assertEqual(posted["result"], "adjusted")
+		self.assertEqual(self._bin(FREE)[0], Decimal(0))
+		self.assertEqual(self._bin(ITEM)[:2], (Decimal(42), Decimal("525")))
+		again, ack2 = self._count(1, (FREE, "3"), (ITEM, "42"))
+		self.assertEqual((again, ack2), (outcome, ack))
+
+	def test_oversold_free_stock_can_be_counted_to_zero(self):
+		frappe.db.set_single_value("Stock Settings", "allow_negative_stock", 1)
+		self._open((FREE, "2", "0"))
+		self._sell(1, FREE, "3")
+		outcome, ack = self._count(1, (FREE, "0"))
+		self.assertEqual(outcome, "posted", ack)
+		self.assertEqual(self._bin(FREE)[:2], (Decimal(0), Decimal(0)))
+
+	def _assert_the_free_line_is_refused_alone(self, counted):
+		outcome, ack = self._count(1, (FREE, counted), (ITEM, "42"))
+		self.assertEqual(
+			(outcome, [x["result"] for x in ack["lines"]]), ("posted", ["rejected", "adjusted"]), ack
+		)
+		self.assertEqual(ack["lines"][0]["refusal"]["code"], "no_valuation_history")
+
+	def _run_waiting_reposts(self):
+		from erpnext.stock.doctype.repost_item_valuation.repost_item_valuation import repost
+
+		for name in frappe.get_all("Repost Item Valuation", {"status": "Queued"}, pluck="name"):
+			repost(frappe.get_doc("Repost Item Valuation", name))
+
+	def test_a_cost_that_erpnext_is_still_recalculating_is_never_counted_as_zero(self):
+		"""A paid receipt dated before a sale of free stock: until ERPNext's repost runs, the last ledger row still
+		shows a zero rate, although 120 of value is already booked."""
+		self._open((FREE, "3", "0"), (ITEM, "40", "12.5"))
+		self._sell(1, FREE, "1", business_date="2026-06-03")
+		# In a test ERPNext reposts at once; on a real site its background job does it later.
+		with mock.patch.dict(frappe.flags, {"dont_execute_stock_reposts": True}):
+			self._receive(10, 12, "2026-06-02", code=FREE)
+		self._assert_the_free_line_is_refused_alone("13")
+		self.assertEqual(self._bin(FREE)[0], Decimal(12))
+
+	def test_a_waiting_recalculation_whose_values_cancel_out_is_not_counted_as_zero(self):
+		"""10 bought at 12 and sold, then 5 free: value 0. Free stock dated before all of it makes FIFO move the
+		120 to the stock on hand, but only once the repost runs. Then the count posts at that cost."""
+		self._open((ITEM, "40", "12.5"))
+		self._receive(10, 12, "2026-06-03", code=FREE)
+		self._sell(1, FREE, "10", business_date="2026-06-04")
+		self._receive(5, 0, "2026-06-05", code=FREE)
+		with mock.patch.dict(frappe.flags, {"dont_execute_stock_reposts": True}):
+			self._receive(10, 0, "2026-06-02", code=FREE)
+		self._assert_the_free_line_is_refused_alone("14")
+		self._run_waiting_reposts()
+		self.assertEqual(self._bin(FREE)[1], Decimal(120))
+		outcome, ack = self._count(2, (FREE, "14"), business_date="2026-06-11")
+		self.assertEqual(outcome, "posted", ack)
+		self.assertEqual(self._bin(FREE)[:2], (Decimal(14), Decimal(112)))  # 15 at 8, now 14
+
+	def test_a_waiting_recalculation_of_another_item_also_blocks_a_zero(self):
+		"""Free stock repacked from another item: a back-dated paid receipt of that item reprices both, but ERPNext
+		queues a repost for the other item only."""
+		self._receive(10, 0, "2026-06-02")
+		repack = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Repack",
+				"company": self.company,
+				"set_posting_time": 1,
+				"posting_date": "2026-06-03",
+				"posting_time": "08:00:00",
+				"items": [
+					{
+						"item_code": ITEM,
+						"qty": 10,
+						"s_warehouse": self.warehouse,
+						"allow_zero_valuation_rate": 1,
+					},
+					{
+						"item_code": FREE,
+						"qty": 10,
+						"t_warehouse": self.warehouse,
+						"is_finished_item": 1,
+					},
+				],
+			}
+		)
+		repack.insert(ignore_permissions=True)
+		repack.submit()
+		self.assertEqual(self._bin(FREE)[:2], (Decimal(10), Decimal(0)))
+		with mock.patch.dict(frappe.flags, {"dont_execute_stock_reposts": True}):
+			self._receive(10, 12, "2026-06-01")
+		self.assertFalse(frappe.db.exists("Repost Item Valuation", {"item_code": FREE}))
+		outcome, ack = self._count(1, (FREE, "9"))
+		self.assertEqual(outcome, "permanently_rejected", ack)
+		self.assertEqual(ack["lines"][0]["refusal"]["code"], "no_valuation_history")
+		self._run_waiting_reposts()
+		self.assertEqual(self._bin(FREE)[1], Decimal(120))

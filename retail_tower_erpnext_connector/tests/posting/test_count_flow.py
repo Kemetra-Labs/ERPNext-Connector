@@ -100,6 +100,7 @@ class _Port:
 			_ITEM2: cf.ItemFacts(True, "Strip", False, True),
 		}
 		self.balances: dict[tuple[str, str], Decimal] = {(_PAIR, _WH): Decimal(10), (_ITEM2, _WH): Decimal(4)}
+		self.rates: dict[str, Decimal] = {}  # the ledger's valuation rate of an item; 5 unless a test says so
 		self.docs: list[cf.ExistingCount] = []
 		self.warehouse_problems: dict[str, str] = {}
 		self.submit_error: Exception | None = None
@@ -124,7 +125,8 @@ class _Port:
 		return list(self.docs)
 
 	def balance_at(self, item, warehouse, stamp):
-		return self.balances.get((item, warehouse), Decimal(0))
+		quantity, rate = self.balances.get((item, warehouse), Decimal(0)), self.rates.get(item, Decimal(5))
+		return cf.LedgerBalance(quantity, rate, quantity * rate)
 
 	def submit(self, payload):
 		if self.submit_error:
@@ -185,7 +187,7 @@ class TestNormalPost:
 		assert payload["purpose"] == "Stock Reconciliation" and payload["company"] == "RT Company"
 		assert payload["items"] == [
 			{"item_code": _PAIR, "warehouse": _WH, "qty": "7"},
-			{"item_code": _ITEM2, "warehouse": _WH, "qty": "0"},
+			{"item_code": _ITEM2, "warehouse": _WH, "qty": 0},
 		]
 		assert (payload["rt_source_system"], payload["rt_external_id"]) == (
 			"retail-tower",
@@ -337,6 +339,73 @@ class TestShapeRules:
 		outcome, client, port, _ = _run(port=port)
 		assert outcome == "failed_transient" and port.submitted == []
 		assert client.acks[0][2].endswith(":failed_transient:c1")
+
+
+class TestCost:
+	"""RTV-49: ERPNext refuses a whole document for one row without a cost."""
+
+	def test_stock_erpnext_holds_at_zero_cost_posts_with_the_zero_allowed_on_that_row_only(self):
+		port = _Port()
+		port.rates[_PAIR] = Decimal(0)
+		outcome, client, port, _ = _run(
+			_item([_line_wire(1, _PAIR, "12"), _line_wire(2, _ITEM2, "2", "Strip")]), port
+		)
+		assert outcome == "posted"
+		assert port.submitted[0]["items"] == [
+			{"item_code": _PAIR, "warehouse": _WH, "qty": "12", "allow_zero_valuation_rate": 1},
+			{"item_code": _ITEM2, "warehouse": _WH, "qty": "2"},
+		]
+		assert [x["result"] for x in _ack(client)["lines"]] == ["adjusted", "adjusted"]
+
+	@pytest.mark.parametrize(
+		"balance",
+		[
+			cf.LedgerBalance(),  # history elsewhere, or sold out: no stock to value
+			cf.LedgerBalance(Decimal(-1)),  # sold below zero with no cost
+			cf.LedgerBalance(Decimal(3), Decimal(0), Decimal("0.5")),  # a value but no rate
+			# value is booked, but not on the last row
+			cf.LedgerBalance(Decimal(12), Decimal(0), Decimal(0), Decimal(120)),
+			# its repost is waiting, and the booked values cancel out
+			cf.LedgerBalance(Decimal(15), recalculating=True),
+		],
+	)
+	def test_a_line_without_a_known_cost_is_refused_alone_with_its_reason(self, balance):
+		port = _Port()
+		others = port.balance_at
+		port.balance_at = lambda item, wh, stamp: balance if item == _PAIR else others(item, wh, stamp)
+		outcome, client, port, _ = _run(
+			_item([_line_wire(1, _PAIR, "2"), _line_wire(2, _ITEM2, "2", "Strip")]), port
+		)
+		assert outcome == "posted"
+		assert [r["item_code"] for r in port.submitted[0]["items"]] == [_ITEM2]
+		first, second = _ack(client)["lines"]
+		assert (first["result"], first["verifiedQtyAfter"]) == ("rejected", None)
+		assert first["refusal"]["code"] == "no_valuation_history" and "cost" in first["refusal"]["message"]
+		assert second["result"] == "adjusted"
+
+	def test_a_count_to_zero_needs_no_cost(self):
+		port = _Port()
+		port.balances[(_PAIR, _WH)], port.rates[_PAIR] = Decimal(-1), Decimal(0)
+		outcome, _, port, _ = _run(_item([_line_wire(1, _PAIR, "0")]), port)
+		assert outcome == "posted"
+		assert port.submitted[0]["items"] == [{"item_code": _PAIR, "warehouse": _WH, "qty": 0}]
+
+	def test_a_line_the_first_run_refused_is_never_reported_as_counted_on_a_replay(self):
+		port = _Port()  # the document holds item 2 only; item 1 has a cost by now, but is not at its target
+		port.docs = [_doc(rows=((_ITEM2, _WH, "0"),))]
+		port.balances[(_ITEM2, _WH)] = Decimal(0)
+		outcome, client, _, _ = _run(port=port)
+		assert outcome == "posted"
+		first, second = _ack(client)["lines"]
+		assert (first["result"], first["refusal"]["code"]) == ("rejected", "provenance_conflict")
+		assert second["result"] == "adjusted"
+
+	def test_a_noop_that_a_back_dated_movement_undid_is_not_confirmed_on_a_replay(self):
+		port = _Port()  # the first run found item 1 at 7; a back-dated receipt of 1 moved it to 8
+		port.docs = [_doc(rows=((_ITEM2, _WH, "0"),))]
+		port.balances = {(_PAIR, _WH): Decimal(8), (_ITEM2, _WH): Decimal(0)}
+		_, client, _, _ = _run(port=port)
+		assert _ack(client)["lines"][0]["refusal"]["code"] == "provenance_conflict"
 
 
 class TestDraftAwareIdempotency:
