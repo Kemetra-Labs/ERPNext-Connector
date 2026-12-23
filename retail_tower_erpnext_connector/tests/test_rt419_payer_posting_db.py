@@ -55,6 +55,7 @@ class TestRt419PayerPostingOnBench(unittest.TestCase):
 		if not _connected_site():
 			self.skipTest("needs a bench site with the app installed (bench run-tests)")
 		from retail_tower_erpnext_connector.provisioner import site_ops
+		from retail_tower_erpnext_connector.tests.bench_support import ensure_fiscal_year
 		from retail_tower_erpnext_connector.tests.test_provisioner_site_ops_db import WIZARD_ARGS
 
 		if not site_ops.inspect()["setup_complete"]:
@@ -64,10 +65,12 @@ class TestRt419PayerPostingOnBench(unittest.TestCase):
 			self.skipTest("the site does not have exactly one Company")
 		self.company = companies[0]
 
+		self.addCleanup(frappe.clear_cache)  # after the rollback: ERPNext caches the fiscal years
 		self.addCleanup(frappe.db.rollback)
 		patcher = mock.patch.object(frappe.db, "commit", lambda *args, **kwargs: None)
 		patcher.start()
 		self.addCleanup(patcher.stop)
+		ensure_fiscal_year(2026)  # the fixed dates below
 		self.warehouse = self._prepare_site()
 
 	# ------------------------------------------------------------------ site fixtures (rolled back)
