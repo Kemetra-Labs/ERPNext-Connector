@@ -258,6 +258,18 @@ _SITES = {
 }
 
 
+def test_the_posting_poll_sends_nothing_after_the_jobs_time_limit(stub, monkeypatch):
+	"""RTV-138: the queue's 300 seconds are up, so no answer about the item in hand may leave."""
+	from retail_tower_erpnext_connector.connector import job_time_limit
+
+	transport = _posting_transport(stub)
+	monkeypatch.setattr(job_time_limit._Limit, "reached", TimeoutError("300 seconds"))
+	with pytest.raises(job_time_limit.JobTimeLimit):
+		transport.post("/p", json={}, headers={})
+	with pytest.raises(job_time_limit.JobTimeLimit):
+		transport.get("/p", params={}, headers={})
+
+
 @pytest.mark.parametrize("site", sorted(_SITES))
 def test_transport_get_sends_the_same_request(stub, site):
 	transport = _SITES[site][0](stub)

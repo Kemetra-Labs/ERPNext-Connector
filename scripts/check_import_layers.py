@@ -57,6 +57,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
 		"connector.credential_slots",
 		"connector.feed_state",
 		"connector.http_transport",
+		"connector.job_time_limit",
 		"connector.observability",
 		"connector.request_id",
 		"connector.scheduling",

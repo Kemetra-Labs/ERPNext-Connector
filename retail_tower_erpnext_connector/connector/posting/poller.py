@@ -23,6 +23,7 @@ import time
 
 import frappe
 
+from ..job_time_limit import end_job_at_time_limit, silent_after_time_limit
 from ..observability.sentry_client import report_unhandled
 from ..request_id import new_request_id
 from ..scheduling import ensure_posting_poll_logged
@@ -49,8 +50,9 @@ def run_posting_poll() -> None:
 	# RT-39 — one UUID per tick, sent as the X-Request-Id of every call (Backend-Core keeps + echoes
 	# it). RT-635 — the same value tags an unhandled tick error in the Connector's Sentry project,
 	# so the event matches Backend-Core's log line. The error is re-raised unchanged.
+	# RTV-138 — the queue's 300 seconds end the run, and nothing is said about the item being posted.
 	request_id = new_request_id()
-	with report_unhandled(job_name="posting_poll", request_id=request_id):
+	with report_unhandled(job_name="posting_poll", request_id=request_id), end_job_at_time_limit():
 		_keep_poll_logged()
 		_run_posting_tick(request_id)
 
@@ -247,8 +249,8 @@ def _build_posting_path(correlation_id: str):
 
 	# Auth-backed HTTP client to DP2 (spec 003), behind the RT-1429 auth circuit: a refused credential holds
 	# the tick back here (a clean skip) instead of failing it, and being reported, every minute.
-	transport = auth_circuit_store.guarded_transport(
-		settings, job_name="posting_poll", request_id=correlation_id
+	transport = silent_after_time_limit(
+		auth_circuit_store.guarded_transport(settings, job_name="posting_poll", request_id=correlation_id)
 	)
 	client = PostingFeedClient(transport, correlation_id=correlation_id)
 	store = FrappePostingLogStore()

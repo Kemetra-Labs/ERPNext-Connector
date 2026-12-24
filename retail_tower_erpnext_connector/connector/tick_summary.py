@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from datetime import UTC
 
 from .auth_circuit import AuthCircuitOpen, AuthRefused
+from .job_time_limit import JobTimeLimit
 
 # The words a summary may carry (``stopped_by`` and outcome names): short lower-case identifiers.
 _WORD = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
@@ -101,6 +102,9 @@ class TickSummary:
 			raise
 		except AuthRefused:
 			self.stop("auth_refused")
+			raise
+		except JobTimeLimit:
+			self.stop("time_limit")
 			raise
 		except Exception:
 			self.stop("error")
