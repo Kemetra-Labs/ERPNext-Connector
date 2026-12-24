@@ -10,7 +10,7 @@ read-back, the Posting Log). It proves:
 * a VAT sale (odd amounts, a visible discount, cash) is posted at exactly the POS total, fully paid,
   with ERPNext's net + VAT = that total and the VAT credited to *Output VAT 14%* in a balanced GL;
 * a partial return of that sale carries the VAT row: the credit note equals the refund and reverses
-  its share of the VAT;
+  its share of the VAT, also after the switch is turned off (RTV-110);
 * an Item that carries its own Item Tax Template is reported by the site check, and its VAT sale or return is
   refused with nothing left behind, whatever ``add_taxes_from_item_tax_template`` says (RTV-106);
 * a sale posted while the switch was off is returned WITHOUT tax after the switch is turned on (a
@@ -350,6 +350,28 @@ class TestVatPostingOnBench(unittest.TestCase):
 				outcome, client = self._offer(self._return(ref, sold, "RT1688-A", "1", "10.49"))
 				self.assertEqual(outcome, "permanently_rejected", client.acks)
 				self.assertIn("item_tax_template", client.acks[-1]["reason"]["message"])
+
+	def test_a_vat_sale_is_returned_with_its_vat_after_the_switch_is_turned_off(self):
+		self._switch(True)
+		sale = self._post(
+			self._work_item("16880000-0000-4000-8000-000000000021", "sale_post", "POS-1688-0021")
+		)
+		self._switch(False)
+		ret = self._post(
+			self._return("16880000-0000-4000-8000-000000000022", "POS-1688-0021", "RT1688-A", "1", "10.49")
+		)
+		self._assert_books(ret, "-10.49")
+		row = ("account_head", "rate", "included_in_print_rate")
+		self.assertEqual(
+			[[t.get(f) for f in row] for t in ret.taxes], [[t.get(f) for f in row] for t in sale.taxes]
+		)
+		self.assertEqual(Decimal(str(ret.taxes[0].tax_amount)).quantize(Decimal("0.01")), Decimal("-1.29"))
+		self.assertFalse(ret.taxes_and_charges)
+		# the switch stayed off: the next sale carries no VAT
+		after = self._post(
+			self._work_item("16880000-0000-4000-8000-000000000023", "sale_post", "POS-1688-0023")
+		)
+		self.assertEqual(len(after.taxes), 0)
 
 	def test_a_sale_posted_with_the_switch_off_is_returned_without_tax(self):
 		self._switch(False)

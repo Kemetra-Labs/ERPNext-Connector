@@ -340,3 +340,32 @@ def test_the_confirmation_makes_one_heartbeat_then_reports_both_slots(slots, mon
 		**ids,
 	}
 	assert beats == [1]
+
+
+# --- RTV-109: the Duties and Taxes group of a Company whose chart is in another language -----------
+
+
+@pytest.mark.parametrize(
+	("holding", "named", "tax_groups", "expected"),
+	[
+		(None, "Duties and Taxes - RT", ["Duties and Taxes - RT", "Other - RT"], "Duties and Taxes - RT"),
+		(None, None, ["الرسوم والضرائب - RT"], "الرسوم والضرائب - RT"),
+		(None, None, [], None),
+		(None, None, ["A - RT", "B - RT"], None),  # which one is the accountant's call: fail closed
+		# the VAT account is already in a Tax group: another one added later changes nothing
+		("A - RT", None, ["A - RT", "B - RT"], "A - RT"),
+		("A - RT", "Duties and Taxes - RT", ["A - RT", "Duties and Taxes - RT"], "A - RT"),
+		# the VAT account was moved out of the Tax groups: the plan then reports the wrong place
+		("Current Assets - RT", None, ["A - RT"], "A - RT"),
+	],
+)
+def test_the_tax_group_is_the_one_in_use_else_the_named_else_the_only_one(
+	monkeypatch, holding, named, tax_groups, expected
+):
+	asked = {}
+	frappe = types.ModuleType("frappe")
+	frappe.db = types.SimpleNamespace(get_value=lambda *a, **k: named)
+	frappe.get_all = lambda doctype, filters, pluck: asked.update(filters) or tax_groups
+	monkeypatch.setitem(sys.modules, "frappe", frappe)
+	assert site_ops._tax_group("RT Co", holding) == expected
+	assert asked == {"company": "RT Co", "is_group": 1, "account_type": "Tax", "root_type": "Liability"}

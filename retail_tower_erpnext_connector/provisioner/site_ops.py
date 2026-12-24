@@ -827,14 +827,35 @@ def _observe_purchase_rows(template: str) -> tuple:
 	)
 
 
+def _tax_group(company: str, holding: str | None) -> str | None:
+	"""The Company's *Duties and Taxes* group. ERPNext names it in the site's language, so it is found by that
+	English name, else as the one group of type Tax under Liabilities (how ERPNext's own tax setup finds it).
+
+	``holding`` is the group the Output VAT account already sits in. When that is a Tax group under Liabilities it
+	stays the answer, so a Tax group added later does not make a finished VAT step ambiguous."""
+	import frappe
+
+	groups = frappe.get_all(
+		"Account",
+		filters={"company": company, "is_group": 1, "account_type": "Tax", "root_type": "Liability"},
+		pluck="name",
+	)
+	if holding in groups:
+		return holding
+	named = frappe.db.get_value(
+		"Account", {"company": company, "account_name": vat.PARENT_ACCOUNT_NAME, "is_group": 1}, "name"
+	)
+	if named:
+		return named
+	return groups[0] if len(groups) == 1 else None  # several: which one is the accountant's call
+
+
 def observe_vat(company: str) -> vat.Observed:
 	"""Read what the site holds of the VAT step (no writes)."""
 	import frappe
 
-	parent = frappe.db.get_value(
-		"Account", {"company": company, "account_name": vat.PARENT_ACCOUNT_NAME, "is_group": 1}, "name"
-	)
 	account = _observe_tax_account(company, vat.ACCOUNT_NAME)
+	parent = _tax_group(company, account.parent_account if account else None)
 	input_account = _observe_tax_account(company, vat.INPUT_ACCOUNT_NAME)
 	purchase = frappe.db.get_value(
 		_PURCHASE_TEMPLATE, {"company": company, "title": vat.PURCHASE_TEMPLATE_TITLE}, "name"

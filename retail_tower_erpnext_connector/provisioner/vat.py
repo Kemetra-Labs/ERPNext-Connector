@@ -11,7 +11,7 @@ itself (official-first: its standard tax engine, no Retail Tower tax maths). Pla
 The step holds, for the site's single Company:
 
 * an **Output VAT 14%** ledger account (``account_type`` Tax, rate 14) under the Company's
-  *Duties and Taxes* group;
+  *Duties and Taxes* group (found by its type when ERPNext named it in another language, RTV-109);
 * the **Sales Taxes and Charges Template** ``RT VAT 14% included``: one row, ``On Net Total``, rate 14,
   ``included_in_print_rate`` 1, on that account. The template's ``disabled`` flag IS the switch: an
   enabled template means the tenant is VAT-registered and the posting builders add its row;
@@ -118,7 +118,10 @@ def wanted_exempt_rows(account: str) -> tuple[tuple[str, str], ...]:
 def _check_placement(o: Observed) -> None:
 	"""Fail closed when the Company has no Duties and Taxes group or the account sits elsewhere."""
 	if o.parent_account is None:
-		raise VatPlanError(f"company {o.company!r} has no {PARENT_ACCOUNT_NAME!r} account group")
+		raise VatPlanError(
+			f"company {o.company!r} has no {PARENT_ACCOUNT_NAME!r} account group, "
+			"and not exactly one Tax group under Liabilities"
+		)
 	for account, parent in ((o.account, o.account_parent), (o.input_account, o.input_account_parent)):
 		if account is not None and parent not in (None, o.parent_account):
 			raise VatPlanError(f"account {account!r} sits under {parent!r}, not {o.parent_account!r}")

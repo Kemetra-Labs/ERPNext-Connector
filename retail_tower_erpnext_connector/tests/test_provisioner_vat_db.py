@@ -8,6 +8,7 @@ The frappe-free tests in ``tests/provisioner/test_vat.py`` prove the plan/diff. 
 
 * the step is idempotent: a second run with the same switch applies nothing, and ``inspect`` reports
   nothing pending;
+* (RTV-109) a chart whose *Duties and Taxes* group has another name gets the step too;
 * the switch is the template's ``disabled`` flag, and it starts off;
 * (RT-1694) a fenced write records the revision next to the switch, and an older or equal revision
   changes nothing;
@@ -90,6 +91,26 @@ class TestProvisionerVat(unittest.TestCase):
 		state = self._state()
 		self.assertEqual(state["pending"], [])
 		self.assertFalse(state["registered"])
+
+	def test_a_chart_in_another_language_gets_the_step_and_keeps_it(self):
+		"""RTV-109: ERPNext names the group in the site's language; a Tax group added later changes nothing."""
+		group = self.ops.observe_vat(self.company).parent_account
+		if frappe.db.get_value("Account", group, "account_name") == vat.PARENT_ACCOUNT_NAME:
+			frappe.db.set_value("Account", group, "account_name", "الرسوم والضرائب")
+		self._ensure(True)
+		self.assertEqual(self.ops.observe_vat(self.company).account_parent, group)
+		frappe.get_doc(
+			{
+				"doctype": "Account",
+				"account_name": "RTV-109 other taxes",
+				"company": self.company,
+				"parent_account": frappe.db.get_value("Account", group, "parent_account"),
+				"is_group": 1,
+				"account_type": "Tax",
+			}
+		).insert(ignore_permissions=True)
+		self.assertEqual(self._ensure(True)["applied"], [])
+		self.assertEqual(self._state()["pending"], [])
 
 	def test_the_created_pieces_have_the_planned_shape(self):
 		self._ensure(False)

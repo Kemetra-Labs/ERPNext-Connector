@@ -1787,6 +1787,10 @@ def _original_vat(work_item: PostingWorkItem) -> VatRow | None:
 	if not rows:
 		return None
 	template = frappe.db.get_value(_SALES_INVOICE, original, "taxes_and_charges")
+	# RTV-110: ERPNext refuses a document that names a disabled template, and the switch is that flag. The
+	# copied row carries the tax by itself, so after VAT was switched off the credit note names no template.
+	if template and frappe.db.get_value(_VAT_TEMPLATE_DOCTYPE, template, "disabled") != 0:
+		template = None
 	return vat_from_invoice_rows(template, rows)
 
 

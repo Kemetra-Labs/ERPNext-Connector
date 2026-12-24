@@ -17,7 +17,8 @@ is the ``disabled`` flag of the site's ``RT VAT 14% included`` Sales Taxes and C
   because no tax row would carry it.
 * **Credit notes** copy the treatment of their ORIGINAL invoice (:func:`vat_from_invoice_rows`), so a
   return of a sale posted before the switch was turned on posts without tax, and one posted with VAT
-  reverses its VAT, whatever the switch says today.
+  reverses its VAT, whatever the switch says today. While the switch is off, the credit note carries the
+  row without naming the template, because ERPNext refuses a disabled one (RTV-110).
 
 This module imports NO frappe.
 """
