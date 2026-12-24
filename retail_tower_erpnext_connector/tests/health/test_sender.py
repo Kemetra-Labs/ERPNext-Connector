@@ -461,3 +461,165 @@ class TestProbeCredential:
 		fake = _Frappe()
 		assert load(fake, _Requests(error=ConnectionError("down"))).probe_credential(self._PROBE) is None
 		assert ("warning", "connector.heartbeat.probe_failed") in _levels(fake)
+
+
+class _RenewingRequests(_Requests):
+	"""Backend-Core asking for a renewal: the beat's answer carries the hint, the renew route answers ``answer``."""
+
+	def __init__(self, status=201, answer=None, *, due=True):
+		super().__init__()
+		self._renew_status, self._answer, self._due = status, answer, due
+
+	def post(self, url, *, json, headers, timeout):
+		self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+		if url.endswith("/credential/renew"):
+			return types.SimpleNamespace(
+				status_code=self._renew_status, headers={}, json=lambda: self._answer
+			)
+		beat = {"acknowledgedAt": "2026-12-24T18:00:00.000Z"}
+		body = {**beat, "credentialRenewalDue": True} if self._due else beat
+		return types.SimpleNamespace(status_code=200, headers={}, json=lambda: body)
+
+
+class TestCredentialRenewal:
+	"""RTV-119: a beat whose answer asks for a renewal fetches the replacement and stages it, once per ask."""
+
+	REGISTRATION = "0190f5a4-1111-7aaa-8bbb-000000000002"
+	NEW = "-".join(["rtv119", "renewed", "test", "value"])
+
+	def _answer(self, **patch):
+		return {
+			"credentialId": "0190f5a4-1111-7aaa-8bbb-000000000001",
+			"registrationId": self.REGISTRATION,
+			"secret": self.NEW,
+			"issuedAt": "2026-12-24T18:00:00.000Z",
+			"expiresAt": "2027-03-24T18:00:00.000Z",
+			**patch,
+		}
+
+	def _beat(
+		self,
+		load,
+		monkeypatch,
+		requests,
+		*,
+		registration=REGISTRATION,
+		slot=True,
+		stored="write",
+		beats=1,
+		rollback_ok=True,
+	):
+		fake = _Frappe()
+		fake.db.get_single_value = lambda doctype, field: (
+			registration if field == "dp2_connector_registration_id" else None
+		)
+		events = []
+		fake.db.commit = lambda: events.append("commit")
+
+		def rollback():
+			events.append("rollback")
+			if not rollback_ok:
+				raise RuntimeError("database gone")
+
+		fake.db.rollback = rollback
+		fake.cache = lambda: types.SimpleNamespace(
+			get_value=fake._cache.get,
+			set_value=lambda key, value, expires_in_sec=None: fake._cache.__setitem__(key, value),
+		)
+		sender = load(fake, requests)
+
+		def stage(**kwargs):
+			events.append(("stage", kwargs))
+			if isinstance(stored, Exception):
+				raise stored
+			return stored
+
+		monkeypatch.setattr(sender.credential_slots, "has_pending_slot", lambda: slot)
+		monkeypatch.setattr(sender.credential_slots, "stage_pending", stage)
+		reports = []
+		monkeypatch.setattr(sender, "capture_tick_error", lambda exc, **tags: reports.append((exc, tags)))
+		for _ in range(beats):
+			sender.run_heartbeat()
+		assert self.NEW not in _logged_text(fake) and _TOKEN not in _logged_text(fake)
+		assert all(self.NEW not in str(exc) for exc, _tags in reports)
+		return fake, events, reports
+
+	def test_it_asks_with_the_current_credential_stages_the_answer_and_commits(self, load, monkeypatch):
+		requests = _RenewingRequests(answer=self._answer())
+		fake, events, reports = self._beat(load, monkeypatch, requests)
+		beat, renew = requests.calls
+		assert beat["url"].endswith("/health/heartbeat")
+		assert renew["url"] == "https://dp2.example/api/connector/v1/erpnext/credential/renew"
+		assert renew["json"] == {} and renew["headers"]["Authorization"] == "Bearer " + _TOKEN
+		assert events == [
+			(
+				"stage",
+				{
+					"registration_id": self.REGISTRATION,
+					"credential_id": self._answer()["credentialId"],
+					"issued_at": self._answer()["issuedAt"],
+					"expires_at": self._answer()["expiresAt"],
+					"secret": self.NEW,
+				},
+			),
+			"commit",
+		]
+		assert _levels(fake) == [("info", "connector.credential.renewal_stored")]
+		assert reports == []
+
+	def test_it_does_not_ask_unless_the_answer_says_so(self, load, monkeypatch):
+		requests = _RenewingRequests(answer=self._answer(), due=False)
+		_fake, events, _reports = self._beat(load, monkeypatch, requests)
+		assert len(requests.calls) == 1 and events == []
+
+	@pytest.mark.parametrize("site", [{"registration": None}, {"registration": ""}, {"slot": False}])
+	def test_a_site_that_cannot_store_it_never_asks(self, load, monkeypatch, site):
+		requests = _RenewingRequests(answer=self._answer())
+		fake, events, reports = self._beat(load, monkeypatch, requests, **site)
+		assert len(requests.calls) == 1 and events == ["rollback"]
+		assert _levels(fake) == [("error", "connector.credential.renewal_failed")]
+		assert len(reports) == 1
+
+	def test_nothing_issued_is_not_a_failure(self, load, monkeypatch):
+		requests = _RenewingRequests(409, {"error": {"code": "renewal_recently_issued", "message": "x"}})
+		fake, events, reports = self._beat(load, monkeypatch, requests)
+		assert events == [] and reports == []
+		assert _levels(fake) == [("info", "connector.credential.renewal_waiting")]
+
+	def test_a_renewal_backend_core_asks_for_and_then_refuses_is_reported(self, load, monkeypatch):
+		requests = _RenewingRequests(409, {"error": {"code": "renewal_not_due", "message": "x"}})
+		fake, _events, reports = self._beat(load, monkeypatch, requests)
+		assert _levels(fake) == [("error", "connector.credential.renewal_failed")]
+		assert "renewal_not_due" in fake.records[-1][1]["detail"] and len(reports) == 1
+
+	def test_a_rollback_that_fails_too_does_not_hide_the_failure(self, load, monkeypatch):
+		requests = _RenewingRequests(answer=self._answer())
+		fake, _events, reports = self._beat(
+			load, monkeypatch, requests, stored=RuntimeError("database gone"), rollback_ok=False
+		)
+		assert _levels(fake) == [
+			("error", "connector.credential.renewal_failed"),
+			("warning", "connector.credential.renewal_rollback_failed"),
+		]
+		assert len(reports) == 1
+
+	def test_another_registration_is_never_stored(self, load, monkeypatch):
+		requests = _RenewingRequests(
+			answer=self._answer(registrationId="0190f5a4-1111-7aaa-8bbb-00000000000f")
+		)
+		_fake, events, reports = self._beat(load, monkeypatch, requests)
+		assert events == ["rollback"] and len(reports) == 1
+
+	@pytest.mark.parametrize("stored", ["stale", RuntimeError("database gone")])
+	def test_a_replacement_that_was_not_stored_is_reported(self, load, monkeypatch, stored):
+		requests = _RenewingRequests(answer=self._answer())
+		fake, events, reports = self._beat(load, monkeypatch, requests, stored=stored)
+		assert events[-1] == "rollback" and len(reports) == 1
+		assert _levels(fake) == [("error", "connector.credential.renewal_failed")]
+
+	def test_a_renewal_that_keeps_failing_is_reported_once_and_the_beats_go_on(self, load, monkeypatch):
+		requests = _RenewingRequests(500, {})
+		fake, _events, reports = self._beat(load, monkeypatch, requests, beats=3)
+		assert len(requests.calls) == 6 and len(reports) == 1
+		assert reports[0][1]["job_name"] == "credential_renewal"
+		assert _levels(fake) == [("error", "connector.credential.renewal_failed")] * 3

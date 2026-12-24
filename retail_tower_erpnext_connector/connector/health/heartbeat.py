@@ -17,7 +17,7 @@ Contract: ``services/backend-core/packages/contracts/openapi/erpnext-connector/c
 
 The connector identity and tenant come from the bearer on Backend-Core's side, never the body, so
 this module sends no identity field and nothing outside that list. A 200 returns ``HeartbeatAck``
-(``acknowledgedAt``); 400 is ``validation_error``, 401 the non-disclosing auth refusal, 500
+(``acknowledgedAt``, and ``credentialRenewalDue`` when the credential should be renewed); 400 is ``validation_error``, 401 the non-disclosing auth refusal, 500
 ``system_failure``.
 
 The HTTP mechanism is the injected :class:`HttpTransport` (the auth-backed transport the pollers
@@ -143,9 +143,11 @@ class HeartbeatReport:
 
 @dataclass(frozen=True)
 class HeartbeatAck:
-	"""Backend-Core's acknowledgement: its own server-clock time for the recorded heartbeat."""
+	"""Backend-Core's acknowledgement: its own server-clock time for the recorded heartbeat, and whether this
+	Connector should renew its credential now (RTV-119; absent from an earlier Backend-Core)."""
 
 	acknowledged_at: str | None
+	credential_renewal_due: bool = False
 
 
 def format_source_clock(moment: datetime) -> str:
@@ -193,5 +195,10 @@ def _interpret(resp: object) -> HeartbeatAck:
 
 
 def _ack(body: object) -> HeartbeatAck:
-	value = body.get("acknowledgedAt") if isinstance(body, dict) else None
-	return HeartbeatAck(acknowledged_at=None if value is None else str(value))
+	if not isinstance(body, dict):
+		return HeartbeatAck(acknowledged_at=None)
+	value = body.get("acknowledgedAt")
+	return HeartbeatAck(
+		acknowledged_at=None if value is None else str(value),
+		credential_renewal_due=body.get("credentialRenewalDue") is True,
+	)

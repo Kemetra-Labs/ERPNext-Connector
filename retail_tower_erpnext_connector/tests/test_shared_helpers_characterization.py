@@ -248,7 +248,7 @@ def _bin_view_transport(stub):
 
 def _heartbeat_transport(stub):
 	sender = importlib.import_module(_SENDER)
-	return sender._build_client("rid-1")._transport
+	return sender._build_transport("rid-1")
 
 
 _SITES = {

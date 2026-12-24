@@ -9,6 +9,7 @@ Neither fallback reaches the RT-1429 auth circuit: only a genuine refusal of eve
 ``requests`` is a stand-in that answers per bearer token, so every assertion is on the calls it saw.
 """
 
+import importlib
 import sys
 import types
 
@@ -658,3 +659,111 @@ def test_only_an_occupant_the_write_would_replace_is_settled(frappe_db):
 	assert occupant.credential_id == "cred-A" and occupant.secret == NEWER
 	assert credential_slots.occupant_to_settle("cred-A", T0) is None  # the same credential: a no-op
 	assert credential_slots.occupant_to_settle("cred-0", "2026-11-27T09:00:00Z") is None  # older: stale
+
+
+# --- RTV-119: the Connector renews its own credential, heartbeat to promotion ----------------------
+
+
+class _RenewingBackend(types.ModuleType):
+	"""Backend-Core: asks for a renewal while OLD is used, and ends OLD at the first request with NEW."""
+
+	cookies = types.SimpleNamespace(set_policy=lambda policy: None)
+
+	def __init__(self, renew_status=201):
+		super().__init__("requests")
+		self.renew_status = renew_status
+		self.accepted = {OLD}
+		self.calls: list[tuple[str, str]] = []
+
+	def Session(self):
+		return self
+
+	def post(self, url, *, json, headers, timeout):
+		token = headers["Authorization"].removeprefix("Bearer ")
+		route = url.rsplit("/", 1)[1]
+		self.calls.append((route, token))
+		if token not in self.accepted:
+			return self._answer(401, {"error": {"code": "unauthorized"}})
+		if token == NEW:
+			self.accepted = {NEW}
+		if route == "heartbeat":
+			due = {"credentialRenewalDue": True} if token == OLD else {}
+			return self._answer(200, {"acknowledgedAt": "2026-12-24T18:00:00.000Z", **due})
+		if self.renew_status != 201:
+			return self._answer(self.renew_status, {})
+		self.accepted.add(NEW)
+		issued = {"issuedAt": "2026-12-24T18:00:00.000Z", "expiresAt": "2027-03-24T18:00:00.000Z"}
+		return self._answer(
+			201, {"credentialId": "cred-new", "registrationId": "REG-1", "secret": NEW, **issued}
+		)
+
+	@staticmethod
+	def _answer(status, body):
+		return types.SimpleNamespace(status_code=status, headers={}, json=lambda: body)
+
+
+@pytest.fixture
+def heartbeat(frappe_db, monkeypatch):
+	"""The real sender, transport, circuit store and slots over the stand-in site; returns (beat, logged, reports)."""
+	name = "retail_tower_erpnext_connector.connector.health.sender"
+	frappe, cache, logged, reports = frappe_db.frappe, {}, [], []
+	frappe_db.singles["dp2_base_url"] = "https://dp2.example"
+	frappe_db.singles[credential_slots.REGISTRATION_ID] = "reg-1"
+	frappe_db.get_single_value = lambda doctype, field: frappe_db.singles.get(field)
+	frappe.cache = lambda: types.SimpleNamespace(
+		get_value=cache.get,
+		set_value=lambda key, value, expires_in_sec=None: cache.__setitem__(key, value),
+		delete_value=lambda key: cache.pop(key, None),
+	)
+	frappe.logger = lambda name=None: types.SimpleNamespace(
+		**{
+			level: (lambda record, level=level: logged.append((level, record)))
+			for level in ("debug", "info", "warning", "error")
+		}
+	)
+	monkeypatch.delitem(sys.modules, name, raising=False)
+	sender = importlib.import_module(name)
+	monkeypatch.setattr(sender, "_report", lambda: types.SimpleNamespace(to_wire=lambda: {}))
+	monkeypatch.setattr(sender, "capture_tick_error", lambda exc, **tags: reports.append(exc))
+	monkeypatch.setattr(
+		auth_circuit_store, "capture_auth_circuit_open", lambda status, **tags: reports.append(status)
+	)
+	yield sender.run_heartbeat, logged, reports
+	sys.modules.pop(name, None)
+
+
+def test_a_renewal_is_staged_by_one_beat_and_promoted_by_the_next(heartbeat, frappe_db, monkeypatch):
+	beat, logged, reports = heartbeat
+	backend = _RenewingBackend()
+	monkeypatch.setitem(sys.modules, "requests", backend)
+	# A replacement whose answer was stored but never used (its secret is dead by now) is replaced.
+	frappe_db.singles.update(
+		{"dp2_pending_credential_id": "cred-lost", "dp2_pending_credential_issued_at": T0}
+	)
+	frappe_db.auth["dp2_pending_token"] = NEWER
+	beat()
+	assert backend.calls == [("heartbeat", NEWER), ("heartbeat", OLD), ("renew", OLD)]
+	assert frappe_db.auth == {"dp2_token": OLD, "dp2_pending_token": NEW}
+	beat()
+	beat()
+	assert backend.calls[3:] == [("heartbeat", NEW), ("heartbeat", NEW)]
+	assert frappe_db.auth == {"dp2_token": NEW}
+	assert frappe_db.singles["dp2_credential_id"] == "cred-new"
+	events = [record["event"] for level, record in logged if level != "debug"]
+	assert events == ["connector.credential.renewal_stored", "connector.credential.promoted"]
+	assert reports == [] and NEW not in str(logged) and OLD not in str(logged)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refusal_on_the_renew_route_alone_never_opens_the_circuit(
+	heartbeat, frappe_db, monkeypatch, status
+):
+	beat, logged, reports = heartbeat
+	backend = _RenewingBackend(renew_status=status)
+	monkeypatch.setitem(sys.modules, "requests", backend)
+	for _ in range(3):
+		beat()
+	assert [route for route, _token in backend.calls].count("heartbeat") == 3  # no beat was held back
+	assert "connector.auth_circuit.opened" not in [record["event"] for _level, record in logged]
+	assert len(reports) == 1 and reports[0].status == status  # the renewal's own report, once
+	assert frappe_db.auth == {"dp2_token": OLD}

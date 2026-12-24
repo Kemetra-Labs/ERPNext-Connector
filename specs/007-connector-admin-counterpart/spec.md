@@ -72,7 +72,7 @@ Because the admin surface is human-session-only (E-2), the Connector **never cal
 - **N-2.** No edit to any DP-2 file. `connector-admin.yaml`, `0021_connector_registration.sql`, and `connector-auth.guard.ts` are **shipped upstream dependencies** (E-1/E-3/E-4); this draft conforms, it does not author or modify them.
 - **N-3.** No Connector-side admin-API client. The admin surface is session-only (E-2); a machine→admin-API client would be rejected by the shipped contract.
 - **N-4.** No change to the 012 posting-feed contract or its `connectorBearer` auth scheme (G-4).
-- **N-5.** No automatic self-rotation by the Connector — the Connector cannot mint its own credential (the admin surface is session-only). Rotation is operator/admin-initiated via the 018 surface; the Connector's role is to detect impending expiry and surface it (OQ-1).
+- **N-5.** No automatic self-rotation by the Connector — the Connector cannot mint its own credential (the admin surface is session-only). Rotation is operator/admin-initiated via the 018 surface; the Connector's role is to detect impending expiry and surface it (OQ-1). *(Superseded by RTV-119: the Connector renews its own credential through `credential-renewal.yaml`, not through the admin surface.)*
 - **N-6.** No mTLS or signed-request rebuild — explicitly the documented upgrade path, not v1 (028 §15 / OQ-10).
 - **N-7.** No raw secret value in any output, log, doc, fixture, or DocType default.
 - **N-8.** No assertion that any DP-2 PR/migration is "done" beyond what `origin/main` evidence shows (E-1…E-4 cite the shipped files/PR #516).

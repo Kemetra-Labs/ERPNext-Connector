@@ -9,9 +9,10 @@ credential problem is a 401 on a live pull/ack. Spec 007 records the credential'
 to the expiry and surface an operator-facing 'credential expiring — request rotation' state BEFORE
 a 401 ever fires (§6, Goal G-2).
 
-The connector CANNOT self-rotate: the 018 admin surface that mints credentials is human-session-only
-(N-5). These helpers only *evaluate* lifecycle state and *apply* a rotation the operator/admin
-performed out-of-band; they never call DP2 and never mint a credential.
+These helpers only *evaluate* lifecycle state and *apply* a rotation performed out-of-band; they never
+call DP2 and never mint a credential. Where Backend-Core has self-renewal switched on (RTV-119,
+``health/renewal.py``) the credential is replaced about 21 days before it ends, so the 14-day warning here
+then means that renewal is stuck.
 
 Design — time is INJECTED, not read from a hidden clock:
   - ``evaluate_expiry`` takes ``now`` and ``expires_at`` as explicit ``datetime`` params, so the
@@ -194,7 +195,7 @@ def evaluate_expiry(
 			should_warn=True,
 			message=(
 				f"DP2 credential {cred} expires at {expires_at.isoformat()} — request rotation "
-				"from the tenant admin before it lapses (the connector cannot self-rotate)."
+				"from the tenant admin before it lapses (it has not renewed itself)."
 			),
 		)
 

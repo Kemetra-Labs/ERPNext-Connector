@@ -17,7 +17,10 @@ On each tick it:
      ERPNext site's database answers a trivial query; the connector runs inside the site, so that
      is what reaching ERPNext means for it) and ``sourceClockAt`` (provenance only).
      ``backlogIndicator`` is left out: the posting backlog lives in Backend-Core and the connector
-     has no count of it, and the contract makes every field optional.
+     has no count of it, and the contract makes every field optional;
+  3. when the answer says the credential ends soon (RTV-119), asks for its replacement with the same
+     credential, outside the auth circuit (a refusal on that route alone never stops posting), and stores it in the PENDING slot (:mod:`..credential_slots`). The current credential
+     stays; the next call of any job presents the replacement, and Backend-Core ends the old one then.
 
 FAILS QUIETLY AND OBSERVABLY. Every failure — configuration, transport, a refused or rejected
 heartbeat — ends in one structured log line and the job returns normally; nothing is re-raised and
@@ -40,6 +43,8 @@ from datetime import UTC, datetime
 
 import frappe
 
+from .. import credential_slots
+from ..observability.sentry_client import capture_tick_error
 from ..request_id import new_request_id
 from ..text import scrub
 from .back_dated_role import UNKNOWN, BackDatedRole, assess_back_dated_role
@@ -52,8 +57,12 @@ from .heartbeat import (
 	advertised_work_item_kinds,
 	format_source_clock,
 )
+from .renewal import RECENTLY_ISSUED, RenewalClient, RenewalNotIssued
 
 _LOGGER = "retail_tower_heartbeat"
+# A renewal is tried on every beat while it is due; its failure is reported to Sentry once in this time.
+_RENEWAL_REPORT_EVERY_S = 6 * 60 * 60
+_RENEWAL_REPORTED_KEY = "retail_tower_credential_renewal_reported"
 
 
 def run_heartbeat() -> None:
@@ -144,13 +153,13 @@ def _opening_writer_ready() -> bool:
 
 def _send_heartbeat(request_id: str) -> None:
 	try:
-		client = _build_client(request_id)
+		transport = _build_transport(request_id)
 	except Exception as exc:  # config/auth not ready — skip the beat, like the pollers do.
 		frappe.logger(_LOGGER).warning(
 			{"event": "connector.heartbeat.skipped", "request_id": request_id, "reason": scrub(str(exc))}
 		)
 		return
-	ack = client.report(_report())
+	ack = HeartbeatClient(transport, correlation_id=request_id).report(_report())
 	frappe.logger(_LOGGER).debug(
 		{
 			"event": "connector.heartbeat.sent",
@@ -158,20 +167,84 @@ def _send_heartbeat(request_id: str) -> None:
 			"acknowledged_at": ack.acknowledged_at,
 		}
 	)
+	if ack.credential_renewal_due:
+		_renew_credential(transport.without_circuit(), request_id)
 
 
-def _build_client(correlation_id: str) -> HeartbeatClient:
-	"""The heartbeat client over the pollers' auth-backed transport (Gate G4 — token via get_password).
+def _renew_credential(transport, request_id: str) -> None:
+	"""RTV-119: ask for the replacement of this credential and store it in the PENDING slot. Never raises.
+
+	Checked first, because a replacement that cannot be stored is lost: the site has the slot, and
+	Connector Settings name a registration. After a failure the current credential goes on, and
+	Backend-Core issues another replacement an hour after the lost one."""
+	log = frappe.logger(_LOGGER)
+	try:
+		registration = frappe.db.get_single_value(credential_slots.SETTINGS, credential_slots.REGISTRATION_ID)
+		if not registration or not credential_slots.has_pending_slot():
+			raise RuntimeError("Connector Settings have no registration id or no pending slot")
+		renewed = RenewalClient(transport, correlation_id=request_id).renew()
+		if registration.strip().lower() != renewed.registration_id.lower():
+			raise RuntimeError("Connector Settings name another registration than the credential's")
+		stored = credential_slots.stage_pending(
+			registration_id=registration,
+			credential_id=renewed.credential_id,
+			issued_at=renewed.issued_at,
+			expires_at=renewed.expires_at,
+			secret=renewed.secret,
+		)
+		frappe.db.commit()
+		if stored != credential_slots.WRITE:
+			raise RuntimeError(f"the replacement was not stored: {stored}")
+	except Exception as exc:  # the beat itself went out; the next one tries again
+		if isinstance(exc, RenewalNotIssued) and exc.code == RECENTLY_ISSUED:
+			log.info({"event": "connector.credential.renewal_waiting", "request_id": request_id})
+			return
+		log.error(
+			{
+				"event": "connector.credential.renewal_failed",
+				"request_id": request_id,
+				"error_class": type(exc).__name__,
+				"detail": scrub(str(exc)),
+			}
+		)
+		_report_renewal_failure(exc, request_id)
+		try:
+			frappe.db.rollback()  # last: it can fail too when the database is why the write failed
+		except Exception:
+			log.warning({"event": "connector.credential.renewal_rollback_failed", "request_id": request_id})
+	else:
+		log.info(
+			{
+				"event": "connector.credential.renewal_stored",
+				"request_id": request_id,
+				"credential_id": renewed.credential_id,
+				"expires_at": renewed.expires_at,
+			}
+		)
+
+
+def _report_renewal_failure(exc: Exception, request_id: str) -> None:
+	"""One Sentry event per ``_RENEWAL_REPORT_EVERY_S``: a renewal that keeps failing ends with a refused
+	credential, so somebody has to hear of it, but not once a minute. Never raises."""
+	try:
+		cache = frappe.cache()
+		if cache.get_value(_RENEWAL_REPORTED_KEY):
+			return
+		cache.set_value(_RENEWAL_REPORTED_KEY, 1, expires_in_sec=_RENEWAL_REPORT_EVERY_S)
+	except Exception:
+		frappe.logger(_LOGGER).warning({"event": "connector.credential.renewal_report_unthrottled"})
+	capture_tick_error(exc, request_id=request_id, job_name="credential_renewal")
+
+
+def _build_transport(correlation_id: str):
+	"""The pollers' auth-backed transport (Gate G4 — token via get_password).
 
 	Raises when ``dp2_base_url`` or ``dp2_token`` is unset, so the tick skips cleanly.
 	"""
 	from .. import auth_circuit_store  # the shared auth-backed transport, behind the RT-1429 auth circuit
 
 	settings = frappe.get_doc("Connector Settings")
-	transport = auth_circuit_store.guarded_transport(
-		settings, job_name="heartbeat", request_id=correlation_id
-	)
-	return HeartbeatClient(transport, correlation_id=correlation_id)
+	return auth_circuit_store.guarded_transport(settings, job_name="heartbeat", request_id=correlation_id)
 
 
 def _connector_version() -> str:

@@ -107,6 +107,16 @@ class RequestsTransport:
 		self._on_slot_error = on_slot_error
 		self._http = None  # the pooled requests.Session, made on the first call (requests is bench-only)
 
+	def without_circuit(self) -> RequestsTransport:
+		"""RTV-119: the same credential and connection for one call whose refusal must not stop the others.
+
+		For a call that is not needed for posting: a 401/403 on its route alone (an edge rule, a guard) says
+		nothing about the credential, which the next heartbeat proves. A staged PENDING credential is not
+		presented; call it after an accepted call, which has already promoted or refused that one."""
+		other = RequestsTransport(self._base, self._token, reload_token=self._reload_token)
+		other._http = self._http
+		return other
+
 	def _session(self):
 		if self._http is None:
 			import requests

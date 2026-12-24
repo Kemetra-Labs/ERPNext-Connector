@@ -87,11 +87,36 @@ replaces `dp2_token`, `dp2_credential_id` and `dp2_credential_expires_at`. It le
 > rehearsed in the RT-1435 drill, path 3 is the only working path. The lab credential is valid until
 > 2027-02-14. Its warning fires on 2027-01-31, and the fallback deadline is 2027-01-15.
 
-### 1. Normal operation: automatic rotation (no step)
+> **Update (2026-12-24, RTV-119).** Path 1 no longer uses the provisioner: the Connector renews its own
+> credential. It is off until Backend-Core has `CONNECTOR_SELF_RENEWAL_ENABLED=true` and a rehearsal on the lab has
+> passed. Until then path 3 is the only working path. Path 2 is still not live.
 
-A managed registration (`managed_by` set, RT-1358) rotates itself 14 days before expiry. The
-provisioner calls the rotate operation and writes the new secret straight into Connector Settings
-(RT-1362). The secret never passes through a person.
+### 1. Normal operation: the Connector renews itself (no step)
+
+About 21 days before the credential ends (`CONNECTOR_SELF_RENEWAL_LEAD_DAYS` on Backend-Core) the heartbeat answer
+asks for a renewal. The Connector fetches a replacement with the credential it is using and stores it in Connector
+Settings, in the pending slot. Its next accepted call ends the old credential. The secret never passes through a person.
+It works for any registration, managed or not, and needs `dp2_connector_registration_id` to be set.
+Two cases are never renewed: a credential issued for no longer than the lead time (it was meant to end), and the
+credential of a suspended or deleted tenant.
+
+**How to see that it worked.** Frappe writes only ERROR lines outside a development site, so a renewal that works
+leaves no line in the Connector's log. Look here instead:
+
+- Backend-Core: the audit row `connector.credential.renewal_issued`, then the API log line
+  `connector.credential.renewed` at the first use of the replacement.
+- Connector Settings: a new `dp2_credential_id` and a later `dp2_credential_expires_at`, and an empty pending slot.
+
+After a failure the old credential goes on, and a new replacement can be issued after an hour. The renewal call never
+opens the auth circuit, so a refusal on that route alone does not stop posting.
+
+**A restored or copied site.** A renewal ends the old credential. A site restored from a backup made before the last
+renewal holds only the ended one and gets a 401: go to path 3. A copy of a live site holds the live credential and can
+renew it, which refuses the original site: clear `dp2_token` on the copy before its scheduler runs.
+
+**A Backend-Core rolled back to an image from before RTV-119.** That image accepts a waiting replacement but does not end
+the old credential. Posting goes on; both stay valid until Backend-Core is current again and the Connector's next call
+ends the old one, or until it expires. After a leak in that time, rotate by hand (path 3), which ends both.
 
 Watch these signals; none of them asks for an action while it stays green:
 
@@ -99,7 +124,8 @@ Watch these signals; none of them asks for an action while it stays green:
 |---|---|---|
 | Expiry gauge | Backend-Core metrics (RT-1400 S2) | Days left on the active credential. It is measured on the server, so a hand-typed date cannot mislead it. |
 | `connector.auth_circuit.opened` + Sentry `outcome=auth_failure` | Connector log; Sentry project `erpnext-connector`, alert 1502909 | The Connector received a 401 or 403 on its credential. A 401 means Backend-Core refused the credential. A 403 can also come from an edge or origin rule, so confirm it came from Backend-Core first (see `403 origin_rejected` below). Then go to path 2. |
-| `posting.credential.expiring` | Connector log, `dp2_credential_warn_days` ahead | The warning fires on every tick from the same 14-day point at which automatic rotation starts, and it does not check rotation status. Check whether a rotation is pending or running first. Go to path 2 only if it has not completed. |
+| `connector.credential.renewal_failed` | Connector heartbeat log; Sentry project `erpnext-connector`, `job_name=credential_renewal`, at most once in 6 hours | A renewal was due and did not finish. The credential still works. Read `error_class` and `detail`: a missing registration id or a missing `bench migrate` is fixed on the site; `renewal_not_due` means that Backend-Core asked and then refused, because the tenant is not active or a rotation is already waiting. If it is still failing 14 days before the end, go to path 3. |
+| `posting.credential.expiring` | Connector log, `dp2_credential_warn_days` ahead | The credential has 14 days or less left. With renewal on, either it is stuck (find `connector.credential.renewal_failed`, and go to path 3 if it cannot be fixed) or the credential was issued for no longer than the lead time and ends as planned. With renewal off, go to path 3 now. |
 | Connector stale rule | Backend-Core, 5 min without a heartbeat | The Connector is silent. Check the circuit before anything else. |
 
 ### 2. Emergency: forced rotation (credential refused, leaked or about to expire)
@@ -119,10 +145,10 @@ Watch these signals; none of them asks for an action while it stays green:
 4. For a **leak**, also confirm in the audit log that the old credential is revoked. Rotation revokes it
    atomically.
 
-### 3. Last resort: human rotation (only when the provisioner is unavailable)
+### 3. Human rotation (the only working path while paths 1 and 2 are off)
 
-Use this only when path 2 cannot run: the provisioner is down or not deployed, or the registration is
-not yet managed. The secret moves **only through the clipboard**, from the browser tab that receives it
+Use this when path 1 is off or stuck and path 2 cannot run: the provisioner is down or not deployed, or the
+registration is not yet managed. The secret moves **only through the clipboard**, from the browser tab that receives it
 into the Connector Settings password field.
 
 **Prerequisites**

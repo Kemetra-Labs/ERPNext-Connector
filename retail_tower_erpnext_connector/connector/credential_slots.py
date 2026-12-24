@@ -5,7 +5,8 @@
 "Credential rotation", owner decision RT-1362 c19107: OVERLAP).
 
 Connector Settings keep the CURRENT credential (``dp2_token`` and its ids, as before) and at most one
-PENDING credential (``dp2_pending_*``). The provisioner writes a rotated credential into the PENDING slot
+PENDING credential (``dp2_pending_*``). The provisioner, and the heartbeat when the Connector renews its own
+credential (RTV-119), write the new one into the PENDING slot
 only (:func:`stage_pending`, a fenced compare-and-set on ``issuedAt``); the shared transport authenticates
 with PENDING while it is present, falls back to CURRENT on a refusal and clears nothing, and on the first
 accepted call with PENDING promotes it to CURRENT (:func:`promote_pending`). CURRENT is therefore only ever

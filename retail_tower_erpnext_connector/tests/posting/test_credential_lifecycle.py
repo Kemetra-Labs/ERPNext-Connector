@@ -7,7 +7,7 @@ Spec 007 (Connector Admin Counterpart, D9/G-2) replaces the connector's purely-r
 (E-5: only a 401 ever surfaces a credential problem) with a proactive one: from the recorded
 ``dp2_credential_expires_at`` the connector compares ``now()`` to the expiry and surfaces an
 operator-facing 'credential expiring — request rotation' state BEFORE a 401 ever fires. The
-connector CANNOT self-rotate (the 018 admin surface is session-only — N-5); it only warns/prompts.
+warning only prompts; self-renewal (RTV-119) is ``health/renewal.py``.
 
 These helpers are pure (frappe-free) so the branching is unit-testable WITHOUT a bench, mirroring
 the ``posting/transport.py`` injected-fake pattern. Time is INJECTED (``now`` + ``expires_at`` are

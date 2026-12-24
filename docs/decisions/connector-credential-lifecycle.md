@@ -43,8 +43,15 @@ Spec 007 adopts that boundary on the connector side. The credential model is now
 - **Proactive expiry warning replaces reactive-only.** The connector compares `now()` to
   `dp2_credential_expires_at` and emits an operator-facing `posting.credential.expiring` ops alert
   *before* a 401. The warning lead time is operator-configurable (`dp2_credential_warn_days`, default
-  14). The connector **cannot self-rotate** — the 018 admin surface is human-session-only; it warns and
-  prompts only. *(007 §6 / OQ-1; #35.)*
+  14). It warns and prompts only. *(007 §6 / OQ-1; #35.)*
+- **The Connector renews its own credential (RTV-119, replaces "cannot self-rotate", N-5).** Off until Backend-Core
+  has `CONNECTOR_SELF_RENEWAL_ENABLED=true`. The heartbeat answer says when (21 days before the end by default); the
+  Connector then asks for a replacement with the credential it is using (`credential-renewal.yaml`) and stores it in
+  the PENDING slot. The next accepted call presents it, Backend-Core ends the old one, and the shared transport
+  promotes it locally. The Connector still never calls the 018 admin surface. This replaces the rotation by the
+  provisioner for renewal: it needs no second service on the ERPNext host, whose own credential a person would have to
+  renew every 30 days. A suspected leak is still a rotation by a person. A credential issued for no longer than the
+  lead time is not renewed: it was meant to end. *(RTV-119.)*
 - **The 401 re-auth handling is preserved from 003 §8.** A 401 surfaces a non-disclosing
   re-authenticate state, never exposes the raw/previous token, and is never blind-retried as transient.
   This reactive path now **coexists** with the proactive expiry path (a credential revoked before its
