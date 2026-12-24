@@ -114,7 +114,22 @@ def _report() -> HeartbeatReport:
 		source_clock_at=format_source_clock(datetime.now(UTC)),
 		accepted_work_item_kinds=advertised_work_item_kinds(opening_writer_ready=_opening_writer_ready()),
 		back_dated_role=_back_dated_role(),
+		site_timezone=_site_timezone(),
 	)
+
+
+def _site_timezone() -> str | None:
+	"""RTV-44: the site's time zone, from the same place the posting clock reads it (``posting/frappe_glue``), because
+	Backend-Core allows a stock count only while that zone and the store's keep the same time. A value it cannot
+	send is left out, so the beat still goes out and counts stay off. Never raises."""
+	try:
+		zone = str(frappe.utils.get_system_timezone() or "")
+	except Exception as exc:
+		frappe.logger(_LOGGER).warning(
+			{"event": "connector.heartbeat.site_timezone_unreadable", "error_class": type(exc).__name__}
+		)
+		return None
+	return zone if 1 <= len(zone) <= 64 else None
 
 
 def _opening_writer_ready() -> bool:

@@ -39,6 +39,7 @@ _CONTRACT_KEYS = {
 	"sourceClockAt",
 	"acceptedWorkItemKinds",
 	"backDatedRole",
+	"siteTimezone",
 }
 
 
@@ -71,6 +72,7 @@ class _Frappe(types.ModuleType):
 		user="rt-connector@x",
 		role_error=None,
 		opening_writer=False,
+		zone="Africa/Cairo",
 	):
 		super().__init__("frappe")
 		self._logger = _Logger()
@@ -100,6 +102,13 @@ class _Frappe(types.ModuleType):
 			exists=lambda doctype, filters: opening_writer and doctype == "Has Role",
 		)
 		self.exceptions = types.SimpleNamespace()
+
+		def _zone():
+			if isinstance(zone, Exception):
+				raise zone
+			return zone
+
+		self.utils = types.SimpleNamespace(get_system_timezone=_zone)
 		self._role, self._role_error = role, role_error
 		self.session = types.SimpleNamespace(user=user)
 		self.get_all_calls = []
@@ -250,6 +259,24 @@ class TestBackDatedRole:
 		assert len(requests.calls) == 1
 		assert requests.calls[0]["json"]["backDatedRole"]["status"] == "unknown"
 		assert requests.calls[0]["json"]["erpnextReachable"] is True
+
+	def test_it_reports_the_sites_time_zone(self, load):
+		requests = _Requests()
+		load(_Frappe(zone="Africa/Cairo"), requests).run_heartbeat()
+		assert requests.calls[0]["json"]["siteTimezone"] == "Africa/Cairo"
+
+	@pytest.mark.parametrize("zone", [None, "", "x" * 65, RuntimeError("settings unreadable")])
+	def test_a_zone_it_cannot_send_is_left_out_and_the_beat_still_goes_out(self, load, zone):
+		requests = _Requests()
+		load(_Frappe(zone=zone), requests).run_heartbeat()
+		assert len(requests.calls) == 1
+		assert "siteTimezone" not in requests.calls[0]["json"]
+		assert requests.calls[0]["json"]["erpnextReachable"] is True
+
+	def test_an_unreadable_zone_is_logged(self, load):
+		fake = _Frappe(zone=RuntimeError("settings unreadable"))
+		load(fake, _Requests()).run_heartbeat()
+		assert ("warning", "connector.heartbeat.site_timezone_unreadable") in _levels(fake)
 
 	def test_a_failing_holder_lookup_is_unknown(self, load):
 		fake, requests = _Frappe(role="Stock Backdater"), _Requests()

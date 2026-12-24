@@ -12,7 +12,8 @@ Contract: ``services/backend-core/packages/contracts/openapi/erpnext-connector/c
   - ``erpnextReachable``  boolean — the connector's own self-report;
   - ``sourceClockAt``     date-time — provenance only; Backend-Core's own clock decides liveness;
   - ``acceptedWorkItemKinds`` the posting work-item kinds this Connector accepts (RT-1427);
-  - ``backDatedRole``     ``{status: verified|missing|unknown, checkedAt}`` (RT-1427).
+  - ``backDatedRole``     ``{status: verified|missing|unknown, checkedAt}`` (RT-1427);
+  - ``siteTimezone``      string, 1..64 chars — the ERPNext site's time zone (RTV-44).
 
 The connector identity and tenant come from the bearer on Backend-Core's side, never the body, so
 this module sends no identity field and nothing outside that list. A 200 returns ``HeartbeatAck``
@@ -60,6 +61,7 @@ CORRELATION_HEADER = "X-Request-Id"
 HEARTBEAT_PATH = "/api/connector/v1/erpnext/health/heartbeat"
 
 _VERSION_MAX_LEN = 64
+_TIMEZONE_MAX_LEN = 64
 _CODE_LIMIT = 64  # characters of a refusal code kept on HeartbeatError
 _INT4_MAX = 2147483647
 
@@ -91,6 +93,7 @@ class HeartbeatReport:
 	source_clock_at: str | None = None
 	accepted_work_item_kinds: tuple[str, ...] | None = None
 	back_dated_role: BackDatedRole | None = None
+	site_timezone: str | None = None
 
 	def to_wire(self) -> dict:
 		"""The ``HeartbeatReport`` body: only contract keys, only set fields, within bounds.
@@ -119,7 +122,7 @@ class HeartbeatReport:
 		return body
 
 	def _count_evidence_wire(self) -> dict:
-		"""RT-1427: the accepted kinds and the back-dated role, validated like the rest."""
+		"""RT-1427: the accepted kinds and the back-dated role, and RTV-44: the site's zone, validated like the rest."""
 		body: dict = {}
 		if self.accepted_work_item_kinds is not None:
 			kinds = sorted(set(self.accepted_work_item_kinds))
@@ -128,6 +131,13 @@ class HeartbeatReport:
 			body["acceptedWorkItemKinds"] = kinds
 		if self.back_dated_role is not None:
 			body["backDatedRole"] = self.back_dated_role.to_wire()
+		if self.site_timezone is not None:
+			if (
+				not isinstance(self.site_timezone, str)
+				or not 1 <= len(self.site_timezone) <= _TIMEZONE_MAX_LEN
+			):
+				raise ValueError(f"siteTimezone must be 1..{_TIMEZONE_MAX_LEN} characters")
+			body["siteTimezone"] = self.site_timezone
 		return body
 
 

@@ -23,6 +23,7 @@ _CONTRACT_KEYS = {
 	"sourceClockAt",
 	"acceptedWorkItemKinds",
 	"backDatedRole",
+	"siteTimezone",
 }
 
 
@@ -80,6 +81,15 @@ class TestReportBody:
 			"sourceClockAt": "2026-10-26T10:00:00.000Z",
 		}
 		assert set(body) <= _CONTRACT_KEYS
+
+	def test_the_site_timezone_is_sent_as_given_and_left_out_when_unknown(self):
+		assert hb.HeartbeatReport(site_timezone="Africa/Cairo").to_wire() == {"siteTimezone": "Africa/Cairo"}
+		assert "siteTimezone" not in hb.HeartbeatReport(connector_version="1").to_wire()
+
+	@pytest.mark.parametrize("zone", ["", "x" * 65, 2])
+	def test_a_site_timezone_the_contract_refuses_fails_before_it_is_sent(self, zone):
+		with pytest.raises(ValueError):
+			hb.HeartbeatReport(site_timezone=zone).to_wire()
 
 	def test_no_identity_field_is_ever_sent(self):
 		body = hb.HeartbeatReport(connector_version="1", erpnext_reachable=False).to_wire()
