@@ -391,6 +391,15 @@ def plan_ledger(
 	return planned
 
 
+def document_keys(work_item: PostingWorkItem) -> list[tuple[str, str]]:
+	"""(DocType, provenance key) of every document this opening work item posts."""
+	body = work_item.opening_ledger
+	if body is None:
+		return [(STOCK_RECONCILIATION, work_item.external_id)]
+	# The keys do not depend on the Temporary Opening account.
+	return [(doc.doctype, doc.external_id) for doc in plan_ledger(work_item, body, "")]
+
+
 def journal_account_problem(
 	body: OpeningLedgerPosting, facts: dict[str, AccountFacts], temporary_opening: str
 ) -> OpeningRefused | None:

@@ -375,7 +375,7 @@ class TestAPaymentErpnextHasIsNeverRefused:
 			(_payment(paid_amount="7.00"), "reconciliation_required"),
 			(_payment(2), "reconciliation_required"),
 			(_payment(0), "reconciliation_required"),
-			(_payment(), "reconciliation_required"),  # posted, then its ack failed
+			(_payment(), "posted"),  # its ack failed
 			(_payment(0, in_flight=True), "failed_transient"),
 		],
 	)
@@ -398,7 +398,9 @@ class TestAPaymentErpnextHasIsNeverRefused:
 			)
 		except RuntimeError:
 			pass  # not acked at all: the lease runs out and the item is offered again
-		assert "permanently_rejected" not in tried and tried[-1] == final and port.submitted == []
+		# RTV-129: the same answer once more, then "offer it again"; never another final answer for a lost one.
+		assert tried[-1] == (final if failures == 1 else "failed_transient") and port.submitted == []
+		assert "permanently_rejected" not in tried
 
 	def test_a_duplicate_whose_second_lookup_fails_is_tried_again(self):
 		port = _PaymentPort()

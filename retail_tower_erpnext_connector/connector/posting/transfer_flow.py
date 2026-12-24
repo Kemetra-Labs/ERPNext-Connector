@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol
 
+from .ack_sender import AckSender, FindDocuments
 from .contracts import (
 	ErpnextDocumentRef,
 	OutcomeAckRequest,
@@ -534,18 +535,24 @@ def _ack_key(work_item: PostingWorkItem, outcome: str) -> str:
 	return f"{work_item.work_item_ref}:{outcome}"
 
 
-class _Acker:
+class _Acker(AckSender):
 	"""Sends the typed acks of one work item (the per-outcome key and version echo included)."""
 
-	def __init__(self, client: PostingFeedClient, work_item: PostingWorkItem, port: TransferErpPort) -> None:
-		self._client, self._item, self._port = client, work_item, port
+	def __init__(
+		self,
+		client: PostingFeedClient,
+		work_item: PostingWorkItem,
+		port: TransferErpPort,
+		find_documents: FindDocuments,
+	) -> None:
+		super().__init__(client, work_item, find_documents)
+		self._port = port
 		self.created: ErpnextDocumentRef | None = None  # set once this run has submitted a document
 
 	def _send(self, ack: OutcomeAckRequest, outcome: str, *, commit: bool = False) -> str:
 		if commit:
 			self._port.commit()  # RT-458: the ERP effects are durable before Backend-Core hears of them
-		self._client.ack_outcome(self._item.work_item_ref, ack, idempotency_key=_ack_key(self._item, outcome))
-		return outcome
+		return self._deliver(ack, outcome, _ack_key(self._item, outcome))
 
 	def posted(self, ref: ErpnextDocumentRef) -> str:
 		ack = OutcomeAckRequest.posted(ref, resolution_version=self._item.resolution_version)
@@ -556,6 +563,9 @@ class _Acker:
 		return self._send(ack, "failed_transient")
 
 	def rejected(self, category: str, message: str) -> str:
+		instead = self._unless_unposted(message)
+		if instead is not None:
+			return instead
 		reason = RejectionReason(category=category, message=plain_bounded_message(message))
 		ack = OutcomeAckRequest.permanently_rejected(reason, resolution_version=self._item.resolution_version)
 		return self._send(ack, "permanently_rejected")
@@ -585,7 +595,13 @@ def post_transfer_work_item(
 	"""Post one ``transfer_dispatch`` or ``transfer_receive`` work item and ack the outcome. Returns the outcome."""
 	if work_item.kind not in ("transfer_dispatch", "transfer_receive"):
 		raise ValueError(f"post_transfer_work_item handles the transfer kinds, got {work_item.kind!r}")
-	acker = _Acker(client, work_item, port)
+	key = (work_item.source_system, work_item.external_id)
+	acker = _Acker(
+		client,
+		work_item,
+		port,
+		lambda: [(STOCK_ENTRY, d.name, d.docstatus) for d in port.existing_documents(*key)],
+	)
 	try:
 		return _post(work_item, acker, store, port, (site_tz, uom_map))
 	except TransferTransient:

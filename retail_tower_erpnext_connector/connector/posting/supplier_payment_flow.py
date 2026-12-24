@@ -446,7 +446,7 @@ def _existing(
 	if decision.action == "in_flight":
 		raise PurchaseTransient(f"{doc.name} is being posted")
 	ref = ErpnextDocumentRef(doctype=PAYMENT_ENTRY, name=doc.name)
-	acker.created = ref  # it exists: any failure from here, also of the ack itself, reconciles it
+	acker.created = ref  # it exists: a failure from here reconciles it (an unconfirmed ack: ``ack_sender``)
 	if decision.action == "reconcile":
 		return acker.reconcile(ref, decision.message)
 	problem = _verification_problem(port, doc.name, body)

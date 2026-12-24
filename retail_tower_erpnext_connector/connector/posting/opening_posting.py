@@ -5,7 +5,8 @@
 outcome, including an unclassified failure, into exactly one typed ack. Pure: nothing here imports frappe.
 
 The ledger leg can submit several documents in one run. Once one of them exists, a later refusal or failure is
-never acked as "nothing posted": it is ``reconciliation_required`` on the document that exists."""
+never acked as "nothing posted": it is ``reconciliation_required`` on the document that exists. The same holds for
+a document an earlier run left (RTV-129)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from .opening_flow import (
 	OpeningErpPort,
 	OpeningRefused,
 	OpeningTransient,
+	document_keys,
 	post_opening_ledger,
 	post_opening_stock,
 )
@@ -42,7 +44,16 @@ def post_opening_work_item(
 	leg = _LEGS.get(work_item.kind)
 	if leg is None:
 		raise ValueError(f"post_opening_work_item does not post {work_item.kind!r}")
-	acker = _Acker(client, work_item, port)  # type: ignore[arg-type]
+	acker = _Acker(
+		client,
+		work_item,
+		port,  # type: ignore[arg-type]
+		lambda: [
+			(doctype, d.name, d.docstatus)
+			for doctype, external_id in document_keys(work_item)
+			for d in port.existing_documents(doctype, work_item.source_system, external_id)
+		],
+	)
 	try:
 		return leg(work_item, acker, store, port, uom_map)
 	except OpeningTransient:

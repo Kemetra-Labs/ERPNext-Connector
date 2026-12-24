@@ -8,8 +8,15 @@ from __future__ import annotations
 
 from .contracts import PostingWorkItem
 from .idempotency import IdempotencyStore
-from .purchase_flow import _ACK_CATEGORY, PurchaseErpPort, PurchaseRefused, PurchaseTransient, post_receipt
-from .purchase_invoice_flow import post_invoice
+from .purchase_flow import (
+	_ACK_CATEGORY,
+	PURCHASE_RECEIPT,
+	PurchaseErpPort,
+	PurchaseRefused,
+	PurchaseTransient,
+	post_receipt,
+)
+from .purchase_invoice_flow import PURCHASE_INVOICE, post_invoice
 from .purchase_return_flow import post_return
 from .supplier_payment_flow import post_payment
 from .transfer_flow import _Acker
@@ -22,6 +29,13 @@ _LEGS = {
 	"purchase_invoice": post_invoice,
 	"supplier_payment": post_payment,
 	"purchase_return": post_return,
+}
+# The DocTypes each kind posts under its own key. A payment is not here: its leg already looks the key up before it
+# can refuse, and never refuses while that is unknown.
+_DOCTYPES = {
+	"purchase_receipt": (PURCHASE_RECEIPT,),
+	"purchase_invoice": (PURCHASE_INVOICE,),
+	"purchase_return": (PURCHASE_RECEIPT, PURCHASE_INVOICE),
 }
 
 
@@ -38,7 +52,17 @@ def post_purchase_work_item(
 	leg = _LEGS.get(work_item.kind)
 	if leg is None:
 		raise ValueError(f"post_purchase_work_item does not post {work_item.kind!r} in this build")
-	acker = _Acker(client, work_item, port)  # type: ignore[arg-type]
+	key = (work_item.source_system, work_item.external_id)
+	acker = _Acker(
+		client,
+		work_item,
+		port,  # type: ignore[arg-type]
+		lambda: [
+			(doctype, d.name, d.docstatus)
+			for doctype in _DOCTYPES.get(work_item.kind, ())
+			for d in port.existing_documents(doctype, *key)
+		],
+	)
 	try:
 		return leg(work_item, acker, store, port, (site_tz, uom_map))  # type: ignore[arg-type]
 	except PurchaseTransient:

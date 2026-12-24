@@ -46,6 +46,31 @@ class AckNotFound(Exception):
 	"""DP2 returned 404 — a cross-tenant / foreign / absent workItemRef (non-disclosing)."""
 
 
+class UnexpectedAckStatus(RuntimeError):
+	"""An ack was answered with a status the contract gives no meaning here (a 400, a 5xx, ...)."""
+
+	def __init__(self, status: int, body: object) -> None:
+		super().__init__(f"unexpected ack status {status}: {body!r}")
+		self.status = status
+
+
+# Client-error statuses that ask for the same request again: timeout, still in progress, too many requests.
+_TRY_AGAIN_STATUSES = frozenset({408, 425, 429})
+
+
+def ack_unconfirmed(exc: Exception) -> bool:
+	"""RTV-129: whether a failed ack leaves open what Backend-Core holds, and says nothing about the document.
+
+	True for no reply at all, a refused credential, a 5xx and "try again". False when Backend-Core refused this ack
+	itself: 409, 404 or another 4xx.
+	"""
+	if isinstance(exc, AckConflict | AckNotFound):
+		return False
+	if isinstance(exc, UnexpectedAckStatus):
+		return exc.status in _TRY_AGAIN_STATUSES or not 400 <= exc.status < 500
+	return True
+
+
 @dataclass(frozen=True)
 class AckResult:
 	"""Outcome of an ack POST: ``recorded`` (201/200 both succeed), ``replayed`` (200 +
@@ -220,4 +245,4 @@ class PostingFeedClient:
 		if status in (200, 201):
 			replayed = str(headers.get("Idempotent-Replayed", "")).lower() == "true"
 			return AckResult(recorded=True, replayed=replayed, body=body)
-		raise RuntimeError(f"unexpected ack status {status}: {body!r}")
+		raise UnexpectedAckStatus(status, body)
