@@ -527,12 +527,14 @@ def verification_problem(leg: _Leg, ledger: list[LedgerRow]) -> str | None:
 
 
 def _ack_key(work_item: PostingWorkItem, outcome: str) -> str:
-	"""The same per-outcome Idempotency-Key rules as the sale and count legs (RT-171, RT-333)."""
-	if outcome == "failed_transient":
-		return f"{work_item.work_item_ref}:failed_transient:{work_item.item_cursor}"
-	if work_item.resolution_version is not None:
+	"""The per-outcome Idempotency-Key of the transfer, purchase and opening legs (RT-171, RT-333).
+
+	RTV-89: the key names the offer (``item_cursor``), not only the item. A repair offers the same item again; under
+	the first refusal's key Backend-Core would take the second one for a repeat and leave the item waiting. An answer
+	that was lost is sent again from the same offer, so it keeps its key."""
+	if outcome != "failed_transient" and work_item.resolution_version is not None:
 		return f"{work_item.work_item_ref}:{outcome}:v{work_item.resolution_version}"
-	return f"{work_item.work_item_ref}:{outcome}"
+	return f"{work_item.work_item_ref}:{outcome}:{work_item.item_cursor}"
 
 
 class _Acker(AckSender):

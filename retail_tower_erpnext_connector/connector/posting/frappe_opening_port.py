@@ -193,12 +193,16 @@ class FrappeOpeningPort:
 		)
 
 	def _guarded(self, call) -> str:
+		"""As a unit, like ``submit``: a half-written party must not be saved with the documents before it."""
+		frappe.db.savepoint(_SAVEPOINT)
 		try:
 			return call()
 		except _transient_exceptions() as exc:
+			self._rollback()
 			raise OpeningTransient(f"{type(exc).__name__}: {exc}") from exc
 		except _dup_provenance_exceptions() as exc:
 			# Two workers created the mirror at once (unique party ref): the next tick finds it.
+			self._rollback()
 			raise OpeningTransient(f"party mirror race: {exc}") from exc
 
 	def _ensure(self, doctype: str, ref_field: str, party_ref: str, name: str, build) -> str:
@@ -337,6 +341,8 @@ class FrappeOpeningPort:
 				doc = frappe.get_doc(payload)
 				doc.insert()
 				doc.submit()
+			if doc.docstatus != 1:  # ERPNext moved it to a background job: undone, never reported as posted
+				raise OpeningRefused("not_submitted", f"ERPNext did not submit the {doc.doctype} at once")
 			return doc.name
 		except BaseException as exc:
 			self._rollback()

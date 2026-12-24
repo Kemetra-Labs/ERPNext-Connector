@@ -281,9 +281,9 @@ class TestDispatchPosts:
 		assert port.committed == 1
 		assert len(client.acks) == 1
 
-	def test_the_ack_key_is_the_per_outcome_key_of_the_work_item(self):
+	def test_the_ack_key_names_the_outcome_and_the_offer(self):
 		_, client, _, _ = _run(_dispatch())
-		assert client.acks[0][2] == "00000000-0000-7000-8000-00000000d001:posted"
+		assert client.acks[0][2] == "00000000-0000-7000-8000-00000000d001:posted:c1"
 
 
 class TestDispatchShape:

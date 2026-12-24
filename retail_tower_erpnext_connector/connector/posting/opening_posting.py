@@ -57,6 +57,10 @@ def post_opening_work_item(
 	try:
 		return leg(work_item, acker, store, port, uom_map)
 	except OpeningTransient:
+		if acker.created is not None:
+			# RTV-89: "try later" does not commit, and a later item's commit would save this document unreported.
+			# Saved now, it is found by its key on the next run.
+			port.commit()
 		return acker.transient()
 	except OpeningRefused as exc:
 		message = f"{exc.code}: {exc.message}"

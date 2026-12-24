@@ -244,6 +244,32 @@ class TestOpeningStock:
 		assert outcome == "permanently_rejected" and not port.submitted
 		assert _rejected_code(client) == code
 
+	def test_a_second_refusal_after_a_new_offer_is_not_a_repeat_of_the_first(self) -> None:
+		port = _Port()
+		port.history.add(ITEM)
+		first, again, repaired = (
+			_run(port, _item(stock_wire(), lambda w, c=cursor: w.update(itemCursor=c)))[1].acks[-1]
+			for cursor in ("7", "7", "9")
+		)
+		assert first == again  # the same offer sent twice is a repeat
+		assert first[1] == repaired[1] and first[2] != repaired[2]
+
+	@pytest.mark.parametrize(("rows", "outcome"), [(100, "posted"), (101, "permanently_rejected")])
+	def test_a_part_erpnext_would_post_in_the_background_is_refused(self, rows, outcome) -> None:
+		def widen(wire):
+			(line,) = wire["openingStock"]["lines"]
+			wire["openingStock"]["lines"] = [
+				{**line, "lineRef": f"L{n}", "erpnextItemRef": {"doctype": "Item", "name": f"I{n}"}}
+				for n in range(rows)
+			]
+
+		port = _Port()
+		port.facts = {f"I{n}": PurchaseItemFacts(True, "Nos") for n in range(rows)}
+		got, client, _ = _run(port, _item(stock_wire(), widen))
+		assert got == outcome
+		if outcome != "posted":
+			assert _rejected_code(client) == "too_many_rows" and not port.submitted
+
 	def test_the_provenance_key_must_match_the_part(self) -> None:
 		port = _Port()
 		item = _item(stock_wire(), lambda w: w.update(externalId="opening_stock:other"))
@@ -355,6 +381,72 @@ class TestOpeningLedger:
 			of.JOURNAL_ENTRY,
 		]
 		assert port.to_balance == 0
+
+	def test_a_passing_error_halfway_saves_what_exists_before_it_answers(self) -> None:
+		port = _posted_stock()
+		saved = port.commits
+		submit = port.submit
+
+		def busy_at_the_payable(payload):
+			if payload["doctype"] == of.PURCHASE_INVOICE:
+				raise of.OpeningTransient("lock wait timeout")
+			return submit(payload)
+
+		port.submit = busy_at_the_payable  # type: ignore[method-assign]
+		outcome, _, _ = _run(port, _item(ledger_wire()))
+		assert outcome == "failed_transient"
+		assert [p["doctype"] for p in port.submitted[1:]] == [of.SALES_INVOICE]
+		assert port.commits == saved + 1  # nothing is left for a later item's commit to save unreported
+		port.submit = submit  # type: ignore[method-assign]
+		assert _run(port, _item(ledger_wire()))[0] == "posted"
+		assert len(port.submitted) == 4 and port.to_balance == 0
+
+	def test_a_duplicate_halfway_saves_what_exists_too(self) -> None:
+		port = _posted_stock()
+		saved = port.commits
+		submit = port.submit
+
+		def raced_at_the_payable(payload):
+			port.duplicate_on_submit = payload["doctype"] == of.PURCHASE_INVOICE
+			return submit(payload)
+
+		port.submit = raced_at_the_payable  # type: ignore[method-assign]
+		assert _run(port, _item(ledger_wire()))[0] == "failed_transient"
+		assert len(port.submitted) == 2 and port.commits == saved + 1
+
+	def test_a_journal_erpnext_would_post_in_the_background_is_refused_before_any_document(self) -> None:
+		def widen(wire):
+			lines = wire["openingLedger"]["journalLines"]
+			template = {**lines[0], "debit": "0.01", "credit": "0"}
+			lines.extend({**template, "lineRef": f"X{n}"} for n in range(50))
+			lines.extend({**template, "lineRef": f"Y{n}", "debit": "0", "credit": "0.01"} for n in range(50))
+
+		port = _posted_stock()
+		_, client, _ = _run(port, _item(ledger_wire(), widen))
+		assert _rejected_code(client) == "too_many_rows" and len(port.submitted) == 1
+
+	def test_a_refusal_on_a_later_run_is_never_nothing_posted(self) -> None:
+		"""The first run saved the receivable; the next one is refused. The batch did post something."""
+		port = _posted_stock()
+		submit = port.submit
+
+		def busy_at_the_payable(payload):
+			if payload["doctype"] == of.PURCHASE_INVOICE:
+				raise of.OpeningTransient("lock wait timeout")
+			return submit(payload)
+
+		port.submit = busy_at_the_payable  # type: ignore[method-assign]
+		assert _run(port, _item(ledger_wire()))[0] == "failed_transient"
+		port.submit = submit  # type: ignore[method-assign]
+		port.currency = "USD"
+		outcome, client, _ = _run(port, _item(ledger_wire()))
+		assert outcome == "reconciliation_required"
+		assert client.acks[-1][1]["documentRef"]["doctype"] == of.SALES_INVOICE
+
+	def test_a_passing_error_before_any_document_saves_nothing(self) -> None:
+		port = _Port()
+		assert _run(port, _item(ledger_wire()))[0] == "failed_transient"
+		assert port.commits == 0
 
 	def test_the_zero_check_refuses_before_anything_is_submitted(self) -> None:
 		port = _posted_stock()

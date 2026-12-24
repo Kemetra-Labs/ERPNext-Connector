@@ -62,6 +62,9 @@ JOURNAL_ENTRY = "Journal Entry"
 OPENING_PURPOSE = "Opening Stock"
 START_OF_DAY = "00:00:00.000000"  # the HH:MM:SS.ffffff form format_time uses
 OPENING_ITEM_NAME = "Opening Invoice Item"  # the row name ERPNext's Opening Invoice Creation Tool gives
+# RTV-89: ERPNext submits a Stock Reconciliation or a Journal Entry of more rows in a background job, so it could not
+# be checked here. Backend-Core cuts and checks to the same number.
+MAX_ROWS = 100
 CONTROL_ACCOUNT_TYPES = frozenset({"Receivable", "Payable", "Stock"})
 
 OpeningTransient = CountTransient
@@ -517,6 +520,8 @@ def amounts_problem(body: OpeningLedgerPosting, precision: int) -> str | None:
 
 def _check_stock_part(body: OpeningStockPosting, port: OpeningErpPort, company: str, uom_map: UomMap) -> str:
 	"""Refuse (fail closed) a part the site cannot post as sent. Returns the Temporary Opening account."""
+	if len(body.lines) > MAX_ROWS:
+		raise _too_many_rows("the part", len(body.lines))
 	currency = port.company_currency(company)
 	if body.currency_code != currency:
 		raise _refuse(
@@ -542,6 +547,10 @@ def _check_stock_part(body: OpeningStockPosting, port: OpeningErpPort, company: 
 			f"{sorted(moved)} already have stock movements at {body.warehouse!r}; an opening is the first movement",
 		)
 	return _temporary_opening(port, company)
+
+
+def _too_many_rows(what: str, rows: int) -> OpeningRefused:
+	return _refuse("too_many_rows", f"{what} has {rows} rows; ERPNext posts at most {MAX_ROWS} at once")
 
 
 def _temporary_opening(port: OpeningErpPort, company: str) -> str:
@@ -709,20 +718,38 @@ def post_opening_ledger(
 	first_part = _stock_parts_ready(work_item, body, port)
 	if first_part == _WAIT:
 		return acker.transient()  # a stock part is not posted yet: retried, never a guess
+	found = _documents_of_earlier_runs(work_item, body, port, acker)
 	site = _check_ledger(body, port)
 	planned = plan_ledger(work_item, body, site.temporary_opening)
 	for doc in planned:
-		found = port.existing_documents(doc.doctype, work_item.source_system, doc.external_id)
-		doc.decision = classify_existing(found, doc.signature, doc.stamp)
+		doc.decision = classify_existing(found.get(doc.external_id, []), doc.signature, doc.stamp)
 		if doc.decision.action in ("reconcile", "in_flight"):
 			return _halt(acker, doc)
 	to_create = [d for d in planned if d.decision.action == "proceed"]
+	for doc in to_create:
+		if doc.doctype == JOURNAL_ENTRY and len(doc.signature) > MAX_ROWS:
+			raise _too_many_rows("the opening journal", len(doc.signature))
 	_zero_check(port, site, to_create)
 	for doc in to_create:
 		halted = _create(work_item, doc, port, body, site, acker)
 		if halted is not None:
 			return halted
 	return _finish(work_item, acker, store, port, site, planned, first_part)  # type: ignore[arg-type]
+
+
+def _documents_of_earlier_runs(
+	work_item: PostingWorkItem, body: OpeningLedgerPosting, port: OpeningErpPort, acker: _Acker
+) -> dict[str, list[ExistingOpening]]:
+	"""The documents that already carry a key of this batch. RTV-89: a run that stopped halfway left some submitted, so
+	a refusal from here on is never acked as "nothing posted"."""
+	found: dict[str, list[ExistingOpening]] = {}
+	for doc in plan_ledger(work_item, body, ""):  # only the keys: they do not depend on the account
+		docs = port.existing_documents(doc.doctype, work_item.source_system, doc.external_id)
+		found[doc.external_id] = docs
+		live = next((d for d in docs if d.docstatus == 1), None)
+		if live is not None:
+			acker.created = ErpnextDocumentRef(doctype=doc.doctype, name=live.name)
+	return found
 
 
 def _finish(
@@ -788,8 +815,9 @@ def _create(
 	"""Submit one document and check its Temporary Opening effect. Returns the ack outcome when the batch halts."""
 	try:
 		name = port.submit(_payload(work_item, doc, port, body, site))
-	except OpeningDuplicateProvenance:
-		return acker.transient()  # a race: the next run re-classifies, never resubmits
+	except OpeningDuplicateProvenance as exc:
+		# A race: the next run re-classifies, never resubmits.
+		raise OpeningTransient(str(exc)) from exc
 	ref = ErpnextDocumentRef(doctype=doc.doctype, name=name)
 	acker.created = ref
 	doc.created = ref

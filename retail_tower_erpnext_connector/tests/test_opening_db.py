@@ -308,6 +308,24 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 		self.assertEqual(owners, {SERVICE_USER})
 		self.assertEqual(self.ops.ensure_opening_writer({"company": self.company})["applied"], [])
 
+	def test_the_largest_part_posts_at_once_and_not_in_a_background_job(self):
+		"""RTV-89: ERPNext queues a Stock Reconciliation of more than 100 rows, so Backend-Core cuts parts at 100."""
+		wire = {}
+		with mock.patch.object(self, "_wire", lambda *args: wire.update(args=args)):
+			self._stock_item()
+		kind, external_id, body, payload, ref = wire["args"]
+		(line,) = payload["lines"]
+		payload["lines"] = []
+		for n in range(100):
+			doc = frappe.copy_doc(frappe.get_doc("Item", ITEM))
+			doc.item_code = doc.item_name = f"{ITEM}-{n:03d}"
+			doc.insert(ignore_permissions=True, set_name=doc.item_code)
+			item = {"doctype": "Item", "name": doc.item_code}
+			payload["lines"].append({**line, "lineRef": f"L{n}", "erpnextItemRef": item})
+		outcome, ack = self._post(self._wire(kind, external_id, body, payload, ref))
+		self.assertEqual(outcome, "posted", ack)
+		self.assertEqual(self._temporary_balance(), Decimal("-50000"))
+
 	def test_a_site_without_the_opening_write_identity_posts_nothing(self):
 		from retail_tower_erpnext_connector.connector.posting.opening_writer import SERVICE_USER
 

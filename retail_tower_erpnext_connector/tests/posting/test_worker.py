@@ -280,7 +280,15 @@ class TestIsolatedRejectionCarriesTheVersion:
 			item["resolutionVersion"] = bad_version
 		wire, key = _reject_isolated(item)
 		assert "resolutionVersion" not in wire
-		assert key == "wi-B:permanently_rejected"
+		assert key == "wi-B:permanently_rejected"  # nor does this page's cursor fit in a key
+
+	def test_a_refusal_after_a_repair_is_not_a_repeat_of_the_first(self):
+		keys = [_reject_isolated({**_bad_item("B"), "itemCursor": c})[1] for c in ("76", "77")]
+		assert keys == ["wi-B:permanently_rejected:76", "wi-B:permanently_rejected:77"]
+
+	@pytest.mark.parametrize("cursor", [None, 7, "", "x" * 300])
+	def test_an_unreadable_cursor_stays_out_of_the_key(self, cursor):
+		assert _reject_isolated({**_bad_item("B"), "itemCursor": cursor})[1] == "wi-B:permanently_rejected"
 
 
 class _Response:

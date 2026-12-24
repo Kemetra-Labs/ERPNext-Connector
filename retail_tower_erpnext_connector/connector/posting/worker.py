@@ -109,11 +109,13 @@ def process_page(
 		# RT-333: echo (and key on) the item's resolution version when it is still readable, so
 		# Backend-Core can fence a rejection of a superseded version like any other attempt.
 		version = _raw_resolution_version(bad.raw)
+		# RTV-89: without a version the key names the offer, so a refusal after a repair is not taken for a repeat.
+		offer = f"v{version}" if version is not None else _raw_cursor(bad.raw)
 		key = f"{bad.work_item_ref}:permanently_rejected"
 		ack_client.ack_outcome(
 			bad.work_item_ref,
 			OutcomeAckRequest.permanently_rejected(reason, resolution_version=version),
-			idempotency_key=key if version is None else f"{key}:v{version}",
+			idempotency_key=key if offer is None else f"{key}:{offer}",
 		)
 		rejected_refs.append(bad.work_item_ref)
 
@@ -140,6 +142,12 @@ def process_page(
 		degraded=degraded,
 		degraded_message="; ".join(parts) if parts else None,
 	)
+
+
+def _raw_cursor(raw: dict) -> str | None:
+	"""The malformed item's ``itemCursor`` when it can be part of a key (a plain number), else ``None``."""
+	cursor = raw.get("itemCursor") if isinstance(raw, dict) else None
+	return cursor if isinstance(cursor, str) and cursor.isascii() and cursor.isdigit() else None
 
 
 def _raw_resolution_version(raw: dict) -> int | None:
