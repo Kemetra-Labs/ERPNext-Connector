@@ -20,3 +20,16 @@ def ensure_fiscal_year(year: int) -> None:
 	frappe.get_doc(
 		{"doctype": "Fiscal Year", "year": str(year), "year_start_date": start, "year_end_date": end}
 	).insert(ignore_permissions=True)
+
+
+def ensure_arabic_translations() -> None:
+	"""Compile Frappe's and ERPNext's Arabic catalogues when the bench was built without assets, as in CI.
+
+	Without them ERPNext answers in English whatever the language is, and a test of an Arabic site proves nothing."""
+	from frappe.gettext.translate import compile_translations
+
+	if frappe._("Action Failed", lang="ar") == "Action Failed":
+		for app in ("frappe", "erpnext"):
+			compile_translations(app, "ar")
+		frappe.translate.clear_cache()
+	assert frappe._("Action Failed", lang="ar") != "Action Failed"

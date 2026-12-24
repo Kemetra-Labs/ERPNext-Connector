@@ -39,6 +39,7 @@ from .count_flow import (
 	SiteStamp,
 )
 from .frappe_exceptions import _dup_provenance_exceptions, _transient_exceptions
+from .frappe_refusals import failure_comment, refusal_code
 from .index_guard import COUNT_INDEXES
 from .posting_time import format_time
 from .warehouse_policy import FrozenWarehouseRejected, assert_postable_warehouse
@@ -64,15 +65,16 @@ def _reads(method):
 def classify_submit_failure(exc: BaseException) -> Exception:
 	"""Map an ERPNext submit failure onto the leg's typed errors (freeze, permission, validation)."""
 	text = f"{type(exc).__name__}: {exc}"
-	lowered = text.lower()
+	code = refusal_code(exc)
+	if code:
+		return CountRefused(code, text)
+	lowered = text.lower()  # the English wording is only a fallback, for a refusal ERPNext words differently
 	if isinstance(exc, frappe.PermissionError) or (
 		any(m in lowered for m in _BACKDATE_MARKERS) and "role" in lowered
 	):
 		return CountRefused("back_dated_permission", text)
 	if any(m in lowered for m in _FREEZE_MARKERS):
 		return CountRefused("closed_period", text)
-	if "valuation rate" in lowered:
-		return CountRefused("no_valuation_history", text)
 	return CountRefused("invalid_shape", text)
 
 
@@ -155,26 +157,12 @@ class FrappeCountPort:
 			posting_time=str(head["posting_time"]),
 			rows=tuple((r["item_code"], r["warehouse"], str(r["qty"])) for r in rows),
 			in_flight=draft and self._locked(head["name"]),
-			failure=self._failure_comment(head["name"]) if draft else None,
+			failure=failure_comment(STOCK_RECONCILIATION, head["name"]) if draft else None,
 		)
 
 	def _locked(self, name: str) -> bool:
 		"""A Draft being submitted is locked (``queue_action`` locks it first); a failed one is not."""
 		return bool(frappe.get_doc(STOCK_RECONCILIATION, name).is_locked)
-
-	def _failure_comment(self, name: str) -> str | None:
-		rows = frappe.get_all(
-			"Comment",
-			filters={
-				"reference_doctype": STOCK_RECONCILIATION,
-				"reference_name": name,
-				"content": ["like", "%Action Failed%"],
-			},
-			fields=["content"],
-			order_by="creation desc",
-			limit=1,
-		)
-		return rows[0]["content"] if rows else None
 
 	@_reads
 	def balance_at(self, item_code: str, warehouse: str, stamp: SiteStamp) -> LedgerBalance:

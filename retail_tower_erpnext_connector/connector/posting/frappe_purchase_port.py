@@ -28,6 +28,7 @@ import frappe
 from ..schema import index_present
 from .frappe_count_port import _reads, classify_submit_failure
 from .frappe_exceptions import _dup_provenance_exceptions, _transient_exceptions
+from .frappe_refusals import failure_comment
 from .index_guard import PURCHASE_INDEXES
 from .purchase_flow import (
 	PURCHASE_RECEIPT,
@@ -206,23 +207,9 @@ class FrappePurchasePort:
 				PurchaseRow(r["item_code"], str(r["qty"]), str(r["rate"]), r["warehouse"] or "") for r in rows
 			),
 			in_flight=draft and bool(frappe.get_doc(doctype, head["name"]).is_locked),
-			failure=self._failure_comment(doctype, head["name"]) if draft else None,
+			failure=failure_comment(doctype, head["name"]) if draft else None,
 			return_against=head.get("return_against") or None,
 		)
-
-	def _failure_comment(self, doctype: str, name: str) -> str | None:
-		rows = frappe.get_all(
-			"Comment",
-			filters={
-				"reference_doctype": doctype,
-				"reference_name": name,
-				"content": ["like", "%Action Failed%"],
-			},
-			fields=["content"],
-			order_by="creation desc",
-			limit=1,
-		)
-		return rows[0]["content"] if rows else None
 
 	# -- VAT and the receipts an invoice bills -------------------------------------------------------
 
@@ -418,7 +405,7 @@ class FrappePurchasePort:
 					paid_amount=str(head["paid_amount"]),
 					references=tuple((r["reference_name"], str(r["allocated_amount"])) for r in refs),
 					in_flight=draft and bool(frappe.get_doc(PAYMENT_ENTRY, head["name"]).is_locked),
-					failure=self._failure_comment(PAYMENT_ENTRY, head["name"]) if draft else None,
+					failure=failure_comment(PAYMENT_ENTRY, head["name"]) if draft else None,
 				)
 			)
 		return out

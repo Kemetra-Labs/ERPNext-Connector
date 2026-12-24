@@ -44,6 +44,7 @@ def _frappe():
 	fake.exceptions = types.SimpleNamespace(
 		UniqueValidationError=type("UniqueValidationError", (fake.ValidationError,), {})
 	)
+	fake._ = lambda message, lang=None: message
 	fake._logger = _Logger()
 	fake.logger = lambda name=None: fake._logger
 	fake.db = types.SimpleNamespace(commit=lambda: None)
@@ -187,6 +188,18 @@ def test_a_transient_site_error_in_a_read_becomes_count_transient(glue):
 		(
 			lambda f: f.ValidationError("Valuation Rate is mandatory if Opening Stock entered"),
 			"no_valuation_history",
+			"validation",
+		),
+		(
+			lambda f: type("FiscalYearError", (f.ValidationError,), {})("ليس في أي سنة مالية نشطة"),
+			"closed_period",
+			"closed_period",
+		),
+		(
+			lambda f: f.ValidationError(
+				"No stock ledger entries were created. Please set the valuation rate"
+			),
+			"invalid_shape",
 			"validation",
 		),
 		(lambda f: f.ValidationError("something else entirely"), "invalid_shape", "validation"),

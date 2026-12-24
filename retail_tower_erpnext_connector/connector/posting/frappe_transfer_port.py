@@ -32,6 +32,7 @@ from ..schema import index_present
 from .count_flow import SiteStamp
 from .frappe_count_port import _reads, classify_submit_failure
 from .frappe_exceptions import _dup_provenance_exceptions, _transient_exceptions
+from .frappe_refusals import failure_comment
 from .index_guard import TRANSFER_INDEXES
 from .transfer_flow import (
 	STOCK_ENTRY,
@@ -163,7 +164,7 @@ class FrappeTransferPort:
 				for r in self._rows(head["name"])
 			),
 			in_flight=draft and self._locked(head["name"]),
-			failure=self._failure_comment(head["name"]) if draft else None,
+			failure=failure_comment(STOCK_ENTRY, head["name"]) if draft else None,
 		)
 
 	def _rows(self, name: str) -> list[dict]:
@@ -202,20 +203,6 @@ class FrappeTransferPort:
 	def _locked(self, name: str) -> bool:
 		"""A Draft being submitted is locked (``queue_action`` locks it first); a failed one is not."""
 		return bool(frappe.get_doc(STOCK_ENTRY, name).is_locked)
-
-	def _failure_comment(self, name: str) -> str | None:
-		rows = frappe.get_all(
-			"Comment",
-			filters={
-				"reference_doctype": STOCK_ENTRY,
-				"reference_name": name,
-				"content": ["like", "%Action Failed%"],
-			},
-			fields=["content"],
-			order_by="creation desc",
-			limit=1,
-		)
-		return rows[0]["content"] if rows else None
 
 	@_reads
 	def dispatch_document(self, name: str) -> DispatchFacts | None:
