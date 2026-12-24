@@ -12,11 +12,14 @@ RT-927 implements the RT-926 design ([Confluence 60391425](https://rahmaqanater.
 | `lab/preresume_probe.py` | The checks that run before posting resumes (embedded in the document). |
 | `lab/tree_hash.py` | Hashes the installed Connector tree for step 1 (embedded in the document). |
 | `lab/restore.sh` | The owner-run restore. **It refuses after resume.** |
+| `shop/` | The ERPNext server as files: compose, setup steps, hourly off-server backups and their restore ([README](shop/README.md), RTV-128). |
 | `tests/` | Stdlib and pytest tests. They run in the `connector/unit-tests-and-lint` job. |
 
 ## The one rule
 
-A database restore is allowed **only before the scheduler resumes**. The ledger records `resumedAt` before the workers start. After that point, posted sales are marked posted in Backend-Core and are never offered again, so a restore would delete invoices from ERPNext with no way back. From that point the only way out is **forward-fix**: deploy a corrected image.
+A database restore is allowed **only before the scheduler resumes**. The ledger records `resumedAt` before the workers start. After that point, posted sales are marked posted in Backend-Core and are not offered again by themselves, so a restore would leave their invoices missing. From that point the way out of a bad **deploy** is **forward-fix**: deploy a corrected image.
+
+A lost or damaged server is another case. Then `shop/restore.sh --live` restores an off-server copy, and Backend-Core's `erp-restore-reoffer` command offers the sales made since that copy again (RTV-128). Follow the [runbook](../../../services/backend-core/docs/operations/shop-backup-restore.md); do not use that path to undo a deploy.
 
 `restore.sh` refuses in either of these cases:
 

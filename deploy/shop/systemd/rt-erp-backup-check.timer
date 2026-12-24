@@ -1,0 +1,10 @@
+# RTV-128
+[Unit]
+Description=Check the ERPNext backups every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+
+[Install]
+WantedBy=timers.target

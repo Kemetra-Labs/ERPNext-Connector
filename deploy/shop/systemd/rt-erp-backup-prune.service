@@ -1,0 +1,14 @@
+# RTV-128: Free the space of retired ERPNext backups and check the store
+[Unit]
+Description=Free the space of retired ERPNext backups and check the store
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/rt-erp/backup.env
+ExecStart=/usr/bin/restic prune
+ExecStart=/usr/bin/restic check --read-data-subset=5%
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

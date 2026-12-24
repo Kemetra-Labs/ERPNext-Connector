@@ -1,0 +1,13 @@
+# RTV-128: One backup of the ERPNext site to the off-server store
+[Unit]
+Description=One backup of the ERPNext site to the off-server store
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/rt-erp/backup.env
+ExecStart=/opt/rt-erp/backup.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=50min

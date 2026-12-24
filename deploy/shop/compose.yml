@@ -1,0 +1,136 @@
+# RTV-128: the ERPNext server (compose project `rt-erp`): ERPNext with the Connector, MariaDB and Redis.
+#
+# On the server: /opt/rt-erp/compose.yml, with /opt/rt-erp/erp.env (from erp.env.example) and /opt/rt-erp/dc.
+# The services follow frappe_docker (compose.yaml and its mariadb, redis and noproxy overrides), in one file.
+#
+# The deploy (../lab/ssm/RT-ErpLabDeploy.json) and ../lab/restore.sh read this file, so keep:
+#   - exactly one `image:` line under x-erp, a full reference on that line (the deploy rewrites it);
+#   - the six ERP service names, and `mariadb`, `redis-cache`;
+#   - exactly one `<volume>:/var/lib/mysql` line and one top-level `volumes:` key;
+#   - the site on 127.0.0.1:18000 only. Nothing here is reachable from the internet.
+# ../tests/test_shop_compose.py checks all of it.
+
+x-erp: &erp
+  image: ghcr.io/kemetra-labs/rt-erpnext@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  restart: unless-stopped
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+x-bench: &bench
+  <<: *erp
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+  environment:
+    # Optional error reports of the Connector (connector/observability/sentry_client.py). Empty = off.
+    RT_CONNECTOR_SENTRY_DSN: ${RT_CONNECTOR_SENTRY_DSN:-}
+    RT_CONNECTOR_RELEASE: ${RT_CONNECTOR_RELEASE:-}
+    DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-}
+  depends_on:
+    configurator: { condition: service_completed_successfully }
+
+services:
+  # Writes the addresses below into sites/common_site_config.json, then ends.
+  configurator:
+    <<: *erp
+    restart: "no"
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+    depends_on:
+      mariadb: { condition: service_healthy }
+      redis-cache: { condition: service_healthy }
+      redis-queue: { condition: service_healthy }
+    entrypoint: ["bash", "-ec"]
+    command:
+      - |
+        ls -1 apps > sites/apps.txt
+        bench set-config -g db_host mariadb
+        bench set-config -gp db_port 3306
+        bench set-config -g redis_cache redis://redis-cache:6379
+        bench set-config -g redis_queue redis://redis-queue:6379
+        bench set-config -g redis_socketio redis://redis-queue:6379
+        bench set-config -gp socketio_port 9000
+        # The Connector asks for work every minute; Frappe v16 ticks every 4 minutes by default.
+        bench set-config -gp scheduler_tick_interval 60
+
+  backend:
+    <<: *bench
+
+  frontend:
+    <<: *bench
+    command: ["nginx-entrypoint.sh"]
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${RT_ERP_SITE:?RT_ERP_SITE required}
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: "120"
+      CLIENT_MAX_BODY_SIZE: 50m
+    depends_on: [backend, websocket]
+    ports:
+      - "127.0.0.1:${RT_ERP_HTTP_PORT:-18000}:8080"
+
+  websocket:
+    <<: *bench
+    command: ["node", "/home/frappe/frappe-bench/apps/frappe/socketio.js"]
+
+  scheduler:
+    <<: *bench
+    command: ["bench", "schedule"]
+
+  queue-short:
+    <<: *bench
+    command: ["bench", "worker", "--queue", "short,default"]
+
+  queue-long:
+    <<: *bench
+    command: ["bench", "worker", "--queue", "long,default,short"]
+
+  mariadb:
+    image: mariadb:11.8
+    restart: unless-stopped
+    logging: *logging
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+      - --innodb-buffer-pool-size=${RT_ERP_DB_MEMORY:-1G}
+    environment:
+      MARIADB_ROOT_PASSWORD: ${RT_ERP_DB_ROOT_PASSWORD:?RT_ERP_DB_ROOT_PASSWORD required}
+    volumes:
+      - erp_db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  redis-cache:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    logging: *logging
+    healthcheck: &redis_health
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis-queue:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - redis_queue:/data
+    healthcheck: *redis_health
+
+# The two that hold the shop's books take their name from erp.env, so a restore can fill new ones and switch over.
+volumes:
+  erp_db:
+    name: ${RT_ERP_DB_VOLUME:-rt-erp_erp_db}
+  sites:
+    name: ${RT_ERP_SITES_VOLUME:-rt-erp_sites}
+  redis_queue:

@@ -1,0 +1,13 @@
+# RTV-128: Age of the newest ERPNext backup
+[Unit]
+Description=Age of the newest ERPNext backup
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/rt-erp/backup.env
+ExecStart=/usr/bin/python3 /opt/rt-erp/backup_check.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2min

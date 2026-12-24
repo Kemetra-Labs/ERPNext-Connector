@@ -1,0 +1,4 @@
+#!/bin/sh
+# RTV-128: `docker compose` for the ERPNext server. On the server: /opt/rt-erp/dc, mode 0755.
+# It names no file, so compose.yml is read, or exactly the files a caller passes with -f (../lab/restore.sh does).
+cd /opt/rt-erp && exec docker compose --project-name rt-erp --env-file erp.env "$@"
