@@ -24,6 +24,7 @@ from itertools import pairwise
 import pytest
 
 from retail_tower_erpnext_connector.connector.posting.tick_budget import TickBudget
+from retail_tower_erpnext_connector.connector.posting.waiting_items import WaitingItems
 
 _POLLER = "retail_tower_erpnext_connector.connector.posting.poller"
 _PKG = "retail_tower_erpnext_connector.connector.posting"
@@ -133,9 +134,13 @@ def poller_env(monkeypatch):
 		env.real_job_enqueued_at = poller._job_enqueued_at
 		poller._job_enqueued_at = lambda: enqueued_at
 		env.real_ready_posting_path = poller._ready_posting_path
-		poller._ready_posting_path = lambda rid, summary: (object(), lambda item: None)
+		poller._ready_posting_path = lambda rid, summary: (types.SimpleNamespace(), lambda item: None)
 		poller._load_cursor = lambda: None
 		poller._save_cursor = env.saved_cursors.append
+		poller._load_waiting = lambda time_limited: WaitingItems(  # RTV-140: nothing waits (its own tests)
+			None, save=lambda entries: None, now=clock, time_limited=time_limited
+		)
+		poller._set_mark = lambda mark: None
 		# The tick's G5 guard (its own tests cover it) is stubbed green: this file is about the loop.
 		sys.modules[_SCHEMA] = types.SimpleNamespace(index_present=lambda *a, **k: True)
 		sys.modules[_GUARD] = types.SimpleNamespace(evaluate=lambda f: types.SimpleNamespace(ok=True))
@@ -351,11 +356,14 @@ class TestCapacitySummary:
 	def test_outcomes_are_counted_per_kind(self, poller_env):
 		env = poller_env(enqueued_at=None, start=0.0, page_seconds=1.0, pages_available=1)
 		outcomes = iter(["posted", "posted", "failed_transient"])
-		env.poller._ready_posting_path = lambda rid, summary: (object(), lambda item: next(outcomes))
+		env.poller._ready_posting_path = lambda rid, summary: (
+			types.SimpleNamespace(),
+			lambda item: next(outcomes),
+		)
 
 		def process_page(client, ack_client, *, since, post_valid):
 			for _ in range(3):
-				post_valid(object())
+				post_valid(types.SimpleNamespace(work_item_ref="w", kind="sale_post", external_id="s"))
 			return types.SimpleNamespace(
 				cursor="c1",
 				next_page_token=None,
@@ -405,7 +413,7 @@ class TestCapacitySummary:
 			env.clock.now += 2.5
 			return False
 
-		env.poller._build_posting_path = lambda _rid: (object(), lambda item: None, _preflight)
+		env.poller._build_posting_path = lambda _rid: (types.SimpleNamespace(), lambda item: None, _preflight)
 		env.poller._run_posting_tick("rid")
 		((_, rec),) = _capacity(env)
 		assert rec["stopped_by"] == "incompatible" and rec["preflight_s"] == 2.5

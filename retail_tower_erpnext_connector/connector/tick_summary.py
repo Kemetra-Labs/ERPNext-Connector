@@ -60,6 +60,16 @@ def rq_enqueued_at() -> float | None:
 		return None
 
 
+def in_rq_job() -> bool:
+	"""Whether this process is running a queued job, which has a time limit. A bench console has none."""
+	try:
+		from rq import get_current_job
+
+		return get_current_job() is not None
+	except Exception:
+		return True
+
+
 def queue_wait_seconds(enqueued_at: float | None, started_at: float) -> float | None:
 	"""Seconds the job waited in the RQ queue, or ``None`` when the enqueue time is unknown."""
 	if enqueued_at is None or not math.isfinite(enqueued_at):

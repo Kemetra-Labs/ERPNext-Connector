@@ -63,7 +63,9 @@ def poller(monkeypatch):
 	module = importlib.import_module(_POLLER)
 	index_guard = importlib.import_module(f"{_PKG}.index_guard")
 	monkeypatch.setattr(index_guard, "evaluate", lambda probe: index_guard.GuardResult(ok=True, missing=()))
-	monkeypatch.setattr(module, "_ready_posting_path", lambda _rid, _summary: (object(), lambda item: None))
+	monkeypatch.setattr(
+		module, "_ready_posting_path", lambda _rid, _summary: (types.SimpleNamespace(), lambda item: None)
+	)
 	module.frappe_stub = fake
 	yield module
 	for namespace, name, value in saved:

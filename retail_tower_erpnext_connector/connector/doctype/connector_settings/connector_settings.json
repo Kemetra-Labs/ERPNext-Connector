@@ -34,7 +34,8 @@
   "feed_state_section",
   "posting_feed_cursor",
   "bin_view_feed_cursor",
-  "bin_view_retry_state"
+  "bin_view_retry_state",
+  "posting_waiting_items"
  ],
  "fields": [
   {
@@ -229,11 +230,18 @@
    "label": "Bin-View Retry State",
    "read_only": 1,
    "description": "RT-883 (read-only, written by the bin-view poller): the RT-176 retry set as JSON. Persisted with the cursor, which passes a failed request only once the retry set holds it."
+  },
+  {
+   "fieldname": "posting_waiting_items",
+   "fieldtype": "Long Text",
+   "label": "Posting Waiting Items",
+   "read_only": 1,
+   "description": "RTV-140 (read-only, written by the posting poller): the documents that wait while the others go on, as JSON. Reason slow: cut off by the job's time limit; refused: Backend-Core refused the answer; behind: belongs to a waiting document. Nothing here is refused."
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-11-27 00:00:01.000000",
+ "modified": "2026-12-24 00:00:01.000000",
  "modified_by": "Administrator",
  "module": "Connector",
  "name": "Connector Settings",

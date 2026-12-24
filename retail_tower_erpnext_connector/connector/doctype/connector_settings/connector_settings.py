@@ -19,6 +19,7 @@ _FEED_STATE_FIELDS = (
 	"posting_feed_cursor",
 	"bin_view_feed_cursor",
 	"bin_view_retry_state",
+	"posting_waiting_items",
 )
 
 

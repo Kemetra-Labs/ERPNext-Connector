@@ -48,6 +48,7 @@ def stub():
 		get_single_value=lambda doctype, field: None,
 		set_single_value=lambda *a, **k: None,
 		commit=lambda: None,
+		rollback=lambda: None,
 	)
 	sys.modules["frappe"] = fake
 	yield fake

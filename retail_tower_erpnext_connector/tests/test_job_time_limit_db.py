@@ -27,6 +27,7 @@ of sweep points per kind.
 import os
 import signal
 import sys
+import time
 import unittest
 from collections import Counter
 from contextlib import contextmanager
@@ -129,10 +130,13 @@ class _Alarm:
 			signal.raise_signal(signal.SIGALRM)
 
 	def _hit(self, frame, event) -> bool:
-		if self.step is None:
-			return event == "call" and self.calls == self.call_number
-		wanted, name, file_ending = self.step
 		code = frame.f_code
+		if self.step is None:
+			# Not inside the database driver: before a query's rows are read the connection is lost, and the tests
+			# after this one with it. test_a_limit_while_the_database_answers is about that moment.
+			in_time = event == "call" and 0 < self.call_number <= self.calls
+			return in_time and "MySQLdb" not in code.co_filename
+		wanted, name, file_ending = self.step
 		return event == wanted and code.co_name == name and code.co_filename.endswith(file_ending)
 
 
@@ -180,6 +184,8 @@ class TestJobTimeLimitOnBench(unittest.TestCase):
 		self.addCleanup(frappe.db.rollback)
 		self._keep_in_test_transaction()
 		ensure_fiscal_year(2026)
+		self._nothing_waits()
+		self.addCleanup(self._nothing_waits)
 		self.warehouse = self.kit._prepare_site()
 		self._configure(kit_module)
 
@@ -198,6 +204,11 @@ class TestJobTimeLimitOnBench(unittest.TestCase):
 			self.addCleanup(patcher.stop)
 		frappe.db.savepoint(SAVED)
 
+	def _nothing_waits(self):
+		"""The cache is not part of the test transaction."""
+		for key in ("rt_posting_waiting_items", "rt_posting_item_in_work"):
+			frappe.cache().delete_value(key)
+
 	def _configure(self, kit_module):
 		settings = frappe.get_doc("Connector Settings")
 		settings.dp2_base_url = "https://backend-core.invalid"
@@ -214,8 +225,8 @@ class TestJobTimeLimitOnBench(unittest.TestCase):
 
 	# ------------------------------------------------------------------ one run of the scheduled job
 
-	def _run_job(self, feed, alarm=None):
-		"""Frappe's scheduled posting job, once, under RQ's own time limit."""
+	def _run_job(self, feed, alarm=None, *, at=None):
+		"""Frappe's scheduled posting job, once, under RQ's own time limit (and at the time ``at``, if given)."""
 		from rq.timeouts import JobTimeoutException, UnixSignalDeathPenalty
 
 		from retail_tower_erpnext_connector.connector import auth_circuit_store
@@ -230,6 +241,9 @@ class TestJobTimeLimitOnBench(unittest.TestCase):
 			mock.patch.object(auth_circuit_store, "guarded_transport", lambda *_a, **_k: feed),
 			mock.patch.object(poller, "_load_cursor", lambda: None),
 			mock.patch.object(poller, "_save_cursor", lambda _cursor: None),
+			mock.patch.object(poller, "_in_background_job", lambda: True),
+			mock.patch.object(poller, "_job_enqueued_at", lambda: at or time.time()),
+			mock.patch.object(poller, "_now", lambda: at or time.time()),
 			mock.patch.object(type(job), "log_status", lambda _self, status: statuses.append(status)),
 			UnixSignalDeathPenalty(300, JobTimeoutException),
 		):
@@ -395,3 +409,72 @@ class TestJobTimeLimitOnBench(unittest.TestCase):
 				self.assertEqual(self._run_job(feed), "Complete")
 				self.assertEqual([a["outcome"] for _ref, a in feed.answers], ["posted"])
 				self.assertEqual(self._rows(), whole)
+
+	def test_a_sale_that_never_fits_does_not_hold_up_the_sales_behind_it(self):
+		"""RTV-140. It is cut off on every run. The sales behind it are posted, a return of it is not refused, a
+		person can see which one it is, and once it fits it is posted, one time."""
+		from erpnext.accounts.doctype.sales_invoice.sales_invoice import SalesInvoice
+
+		slow, slow_return = self._wire("sale", 1), self._wire("return", 1)
+		feed = _Feed([slow, slow_return, self._wire("sale", 2), self._wire("sale", 3)])
+		real, too_slow, hits = SalesInvoice.make_gl_entries, True, []
+
+		def make_gl_entries(invoice, *args, **kwargs):
+			if too_slow and invoice.get("rt_external_id") == slow["externalId"]:
+				hits.append(invoice.name)
+				signal.raise_signal(signal.SIGALRM)
+			return real(invoice, *args, **kwargs)
+
+		def told():
+			return [(ref, answer["outcome"]) for ref, answer in feed.answers]
+
+		good = [(self._wire("sale", n)["workItemRef"], "posted") for n in (2, 3)]
+		now = time.time()
+		with mock.patch.object(SalesInvoice, "make_gl_entries", make_gl_entries):
+			self.assertEqual([self._run_job(feed, at=now + 60 * n) for n in range(2)], ["Failed", "Failed"])
+			self.assertEqual(told(), [])
+			self.assertEqual(self._run_job(feed, at=now + 120), "Complete")
+			self.assertEqual(told(), good)
+			waiting = frappe.parse_json(
+				frappe.db.get_single_value("Connector Settings", "posting_waiting_items")
+			)
+			self.assertEqual(
+				{ref: entry["reason"] for ref, entry in waiting.items()},
+				{slow["workItemRef"]: "slow", slow_return["workItemRef"]: "behind"},
+			)
+			self.assertTrue(
+				frappe.db.exists("Error Log", {"method": ["like", f"%{slow['externalId']} waits%"]})
+			)
+			self.assertEqual(self._run_job(feed, at=now + 180), "Complete")
+			self.assertEqual(len(hits), 2, "it is not tried again on every run")
+			self.assertEqual(self._run_job(feed, at=now + 2 * 3600), "Failed")  # its turn: still too slow
+			self.assertEqual(told(), good)
+			too_slow = False
+			for minutes in (121, 300, 301):  # the run after the cut plans the next try, 2 hours later
+				self.assertEqual(self._run_job(feed, at=now + minutes * 60), "Complete")
+		self.assertEqual(
+			told(), [*good, (slow["workItemRef"], "posted"), (slow_return["workItemRef"], "posted")]
+		)
+		self.assertEqual(
+			frappe.db.count(
+				"Sales Invoice", {"rt_external_id": slow["externalId"], "is_return": 0, "docstatus": 1}
+			),
+			1,
+		)
+		self.assertEqual(frappe.db.get_single_value("Connector Settings", "posting_waiting_items"), "{}")
+
+	def test_the_items_inside_a_product_bundle_are_found(self):
+		"""RTV-140: behind a waiting item a bundle is compared by what is inside it."""
+		from retail_tower_erpnext_connector.connector.posting.poller import _bundle_components
+
+		inside = sorted(line["erpnextItemRef"]["name"] for line in self._wire("sale", 1)["sale"]["lines"])
+		box = frappe.copy_doc(frappe.get_doc("Item", inside[0]))
+		box.update({"item_code": "RTV140-BOX", "item_name": "RTV140-BOX", "is_stock_item": 0, "barcodes": []})
+		box.insert(ignore_permissions=True)
+		self.assertEqual(_bundle_components(frozenset({"RTV140-BOX", *inside})), frozenset())
+		items = [{"item_code": code, "qty": 1} for code in inside]
+		frappe.get_doc({"doctype": "Product Bundle", "new_item_code": "RTV140-BOX", "items": items}).insert(
+			ignore_permissions=True
+		)
+		self.assertEqual(_bundle_components(frozenset({"RTV140-BOX"})), frozenset(inside))
+		self.assertEqual(_bundle_components(frozenset(inside)), frozenset())

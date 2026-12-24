@@ -109,6 +109,22 @@ forget rt_bin_view_cursor bin_view_feed_cursor
 
 The stock-ledger import needs nothing: Backend-Core tells it to start again by itself.
 
+### When a document waits
+
+A document that ERPNext cannot post within the 300 seconds of one run no longer holds up the others: it waits, and is tried again after 1, 2, 4 and then every 8 hours. A stock count of the same goods waits for it. Backend-Core is told nothing about it, so nothing is refused. ERPNext's Error Log names it ("Retail Tower: … waits"), and **Connector Settings > Posting Waiting Items** lists what waits, why and until when. `slow`: it needs more time than a run has. `refused`: Backend-Core did not take the answer. `behind`: it needs a document that waits; with no next try it is posted right after that one.
+
+A document that stays `slow` can be posted without a time limit. Do it outside shop hours, with the scheduler and both queues stopped, so that two runs never work at once:
+
+```bash
+cd /opt/rt-erp && ./dc stop scheduler queue-short queue-long
+./dc exec backend bench --site <site> execute retail_tower_erpnext_connector.connector.posting.poller.run_posting_poll
+./dc up -d
+```
+
+Repeat the middle line until **Posting Waiting Items** is empty or only shows what you know about; one run posts at most 20 pages of new documents first.
+
+Before this existed, a document whose answer was refused could be passed over for good. To have those offered again, run the `rt_posting_cursor` line of the section above once.
+
 ## From test books to the shop's books
 
 Once, before the shop opens. `./wipe.sh --site <new site name>` is a dry run: it prints what is there and what is missing. With `--apply` it asks for a typed sentence, stops the server, and points `erp.env` at new, empty volumes and the new site name. The old volumes stay until someone removes them, and it prints the command that undoes it. It refuses unless `./restore.sh --drill` read back as many invoices and Connector documents in the last 24 hours, up to the same newest invoice. Then make the new site as above, from step 2.

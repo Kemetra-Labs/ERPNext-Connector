@@ -89,14 +89,19 @@ class _SilentAfterTimeLimit:
 		self._transport = transport
 
 	def get(self, path, *, params, headers):
-		_stop_if_reached()
+		stop_if_reached()
 		return self._transport.get(path, params=params, headers=headers)
 
 	def post(self, path, *, json, headers):
-		_stop_if_reached()
+		stop_if_reached()
 		return self._transport.post(path, json=json, headers=headers)
 
 
-def _stop_if_reached() -> None:
-	if _Limit.reached is not None:
+def time_limit_reached() -> bool:
+	"""Whether the job's time is up, also when an ordinary error has replaced :class:`JobTimeLimit` since."""
+	return _Limit.reached is not None
+
+
+def stop_if_reached() -> None:
+	if time_limit_reached():
 		raise JobTimeLimit(str(_Limit.reached))

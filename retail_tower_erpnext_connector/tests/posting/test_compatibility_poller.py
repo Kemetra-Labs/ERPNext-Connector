@@ -90,7 +90,7 @@ def _wire(monkeypatch, poller, *, profile_ok):
 
 	def _build(_correlation_id):
 		calls["build"] += 1
-		return object(), lambda item: None, _preflight
+		return types.SimpleNamespace(), lambda item: None, _preflight
 
 	def _page(*args, **kwargs):
 		calls["pages"] += 1
@@ -131,7 +131,7 @@ class TestComposition:
 			def _boom():
 				raise RuntimeError("profile bug")
 
-			return object(), lambda item: None, _boom
+			return types.SimpleNamespace(), lambda item: None, _boom
 
 		monkeypatch.setattr(poller, "_build_posting_path", _build)
 		poller.run_posting_poll()

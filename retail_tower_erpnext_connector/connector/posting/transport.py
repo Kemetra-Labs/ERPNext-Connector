@@ -16,6 +16,7 @@ concrete HTTP/auth-backed transport and the live round-trip are ⏳ BENCH-VALIDA
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..auth_circuit import AUTH_REFUSAL_STATUSES, AuthRefused
@@ -126,6 +127,8 @@ class PostingFeedClient:
 	def __init__(self, transport: HttpTransport, *, correlation_id: str) -> None:
 		self._transport = transport
 		self._correlation_id = correlation_id
+		# RTV-140: asked before each answer is sent; it raises to keep the answer back.
+		self.before_ack: Callable[[OutcomeAckRequest], None] | None = None
 
 	def _headers(self, extra: dict | None = None) -> dict:
 		headers = {CORRELATION_HEADER: self._correlation_id}
@@ -218,6 +221,8 @@ class PostingFeedClient:
 		are both success; 409 → :class:`AckConflict` (operator attention, no blind retry);
 		404 → :class:`AckNotFound` (non-disclosing).
 		"""
+		if self.before_ack is not None:
+			self.before_ack(ack)
 		extra = {IDEMPOTENCY_HEADER: idempotency_key} if idempotency_key else None
 		resp = self._transport.post(
 			_ACK_PATH_TEMPLATE.format(work_item_ref=work_item_ref),

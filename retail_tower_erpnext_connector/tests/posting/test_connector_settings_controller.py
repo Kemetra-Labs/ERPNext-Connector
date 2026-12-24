@@ -28,6 +28,7 @@ _FEED_STATE = {
 	"posting_feed_cursor": "posting-c-9",
 	"bin_view_feed_cursor": "bin-c-4",
 	"bin_view_retry_state": '{"r-1": {"request": {}, "failures": 1}}',
+	"posting_waiting_items": '{"w-1": {"reason": "slow"}}',
 }
 
 
@@ -78,5 +79,6 @@ def test_a_form_save_never_moves_a_feed_cursor_back(controller):
 	doc.posting_feed_cursor = "posting-c-1"  # stale values from a form opened before the poller's write
 	doc.bin_view_feed_cursor = "bin-c-1"
 	doc.bin_view_retry_state = "{}"
+	doc.posting_waiting_items = "{}"
 	doc.validate()
 	assert {field: doc.get(field) for field in _FEED_STATE} == _FEED_STATE

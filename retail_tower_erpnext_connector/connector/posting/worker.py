@@ -49,10 +49,10 @@ class PageResult:
 
 	``degraded`` is True when the page carried ≥1 contract-violating item (acked
 	`permanently_rejected`) OR ≥1 item whose ack DP2 rejected (409/404 — `ack_failed_refs`). The
-	cursor always advances on a degraded page — every item reached a terminal disposition, so
-	re-pulling would be a forbidden retry (re-P2b). ``degraded_message`` is the operational-alert
-	text the caller logs (None when not degraded). ``ack_failed_refs`` are posted-but-ack-rejected
-	items that DP2's reconciliation (017) owns — the connector does not retry them.
+	caller advances the cursor on a degraded page too, unless an item of it waits (RTV-140): re-pulling
+	what has its outcome would be a forbidden retry (re-P2b). ``degraded_message`` is the operational-alert
+	text the caller logs (None when not degraded). ``ack_failed_refs`` are items whose answer DP2
+	refused: its reconciliation (017) owns them, unless it still offers them (RTV-140, ``waiting_items``).
 	"""
 
 	cursor: str
@@ -85,9 +85,9 @@ def process_page(
 
 	# 1. Post every valid work item (the happy path; each is independently idempotent).
 	#    An AckConflict (409) / AckNotFound (404) from a valid item's ack is ISOLATED, not fatal:
-	#    DP2 owns reconciliation (017); the connector must NOT blind-retry or let one item wedge the
-	#    loop (the same poison-pill class as a degraded page). Collect the ref, mark degraded, go on
-	#    — every item still reaches a terminal disposition, so the cursor advances.
+	#    DP2 owns reconciliation (017); the connector must NOT let one item wedge the loop (the same
+	#    poison-pill class as a degraded page). Collect the ref, mark degraded, go on. RTV-140: the
+	#    poller keeps the cursor before it, so an item DP2 still offers is tried again later.
 	ack_failed_refs: list[str] = []
 	posted_count = 0
 	for work_item in page.items:
@@ -131,7 +131,7 @@ def process_page(
 	if ack_failed_refs:
 		parts.append(
 			f"{len(ack_failed_refs)} item(s) posted but their ack was rejected by DP2 "
-			f"(409/404 — reconciliation case 017, NOT retried): {', '.join(ack_failed_refs)}"
+			f"(409/404 — reconciliation case 017; tried again only if DP2 still offers it): {', '.join(ack_failed_refs)}"
 		)
 	return PageResult(
 		cursor=page.cursor,

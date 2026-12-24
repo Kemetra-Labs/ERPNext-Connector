@@ -401,7 +401,9 @@ class TestPostingUnaffected:
 		)
 		pages = []
 		monkeypatch.setattr(
-			poller, "_build_posting_path", lambda _rid: (object(), lambda item: None, lambda: True)
+			poller,
+			"_build_posting_path",
+			lambda _rid: (types.SimpleNamespace(), lambda item: None, lambda: True),
 		)
 		monkeypatch.setattr(
 			poller.worker,

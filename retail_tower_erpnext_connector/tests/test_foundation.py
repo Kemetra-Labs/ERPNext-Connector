@@ -79,6 +79,7 @@ APPROVED_SETTINGS_FIELDS = frozenset(
 		"posting_feed_cursor",
 		"bin_view_feed_cursor",
 		"bin_view_retry_state",
+		"posting_waiting_items",
 	}
 )
 
