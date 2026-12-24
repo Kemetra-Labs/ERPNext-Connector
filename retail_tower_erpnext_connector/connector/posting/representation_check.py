@@ -10,7 +10,9 @@ Retail Tower is the pricing authority (Pricing 656-659). ``ignore_pricing_rule``
   rate, amount and warehouse, exactly; plus ``price_list_rate`` = the sent list price, exactly the
   discount Retail Tower sent (``discount_amount`` = the sent per-unit discount, 0 when none was sent;
   ``discount_percentage`` = 0) and no margin (empty ``margin_type``, ``margin_rate_or_amount`` = 0).
-  An extra row (e.g. a free item) or a missing one is a mismatch.
+  An extra row (e.g. a free item) or a missing one is a mismatch. When the VAT row was sent, the line's
+  ``item_tax_template`` too: ERPNext fills in or replaces it from the Item or Item Group, which changes
+  the VAT inside an unchanged total.
 * **per document**: currency (ERPNext v15 holds it on the parent, not on Sales Invoice Item),
   customer and company (set explicitly in the payload: the site default for a sale, the original
   invoice's for a credit note); ``ignore_pricing_rule`` = 1 (RT-377); no tax row (D4: Retail Tower
@@ -73,6 +75,8 @@ class ExpectedLine:
 
 	``price_list_rate`` ``None`` means the list price sent was the rate (RT-377); ``discount_amount`` is
 	the per-unit discount the Connector itself sent (RT-857), ``"0"`` when it sent none.
+	``item_tax_template`` is ``""`` when a VAT invoice's line was sent without one, and ``None`` (exempt)
+	on an invoice without a tax row, where a template changes no amount.
 	"""
 
 	item_code: str
@@ -83,6 +87,7 @@ class ExpectedLine:
 	warehouse: str | None
 	price_list_rate: str | None = None
 	discount_amount: str = "0"
+	item_tax_template: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,16 +133,17 @@ def expected_from_payload(
 	company = None if "company" in exempt else payload.get("company")
 	if not company and "company" not in exempt:
 		raise RepresentationMismatch(f"{PREFIX} the expected company (site default) is not configured")
+	taxes = None if "taxes" in exempt else expected_tax_rows(payload)
 	return ExpectedInvoice(
 		currency=str(payload["currency"]),
 		customer=None if "customer" in exempt else str(payload["customer"]),
 		company=str(company) if company else None,
-		lines=tuple(_expected_line(item, exempt) for item in payload["items"]),
-		taxes=None if "taxes" in exempt else expected_tax_rows(payload),
+		lines=tuple(_expected_line(item, exempt, vat=bool(taxes)) for item in payload["items"]),
+		taxes=taxes,
 	)
 
 
-def _expected_line(item: Mapping[str, object], exempt: frozenset[str]) -> ExpectedLine:
+def _expected_line(item: Mapping[str, object], exempt: frozenset[str], *, vat: bool) -> ExpectedLine:
 	return ExpectedLine(
 		item_code=str(item["item_code"]),
 		qty=str(item["qty"]),
@@ -147,6 +153,7 @@ def _expected_line(item: Mapping[str, object], exempt: frozenset[str]) -> Expect
 		warehouse=None if "warehouse" in exempt else str(item["warehouse"]),
 		price_list_rate=str(item.get("price_list_rate", item["rate"])),
 		discount_amount=str(item.get("discount_amount") or "0"),
+		item_tax_template=str(item.get("item_tax_template") or "") if vat else None,
 	)
 
 
@@ -171,6 +178,7 @@ def _row_values(row) -> dict[str, object]:
 		"price_list_rate",
 		"discount_amount",
 		"margin_type",
+		"item_tax_template",
 		*_ZERO_FIELDS,
 	)
 	return {field: row.get(field) for field in fields}
@@ -186,7 +194,8 @@ def replay_exemptions(work_item: PostingWorkItem) -> frozenset[str]:
 	cannot change after submit.
 
 	RT-1688: the tax rows are exempt too (the VAT switch may have changed since the invoice was
-	posted); the document is still held to no tax row or the one included VAT row the Connector sends.
+	posted); the document is still held to no tax row or the one included VAT row the Connector sends. The
+	line's ``item_tax_template`` is exempt with them.
 
 	RT-419: a payer-bearing sale keeps its ``customer`` compared. The frozen resolution carries the payer's
 	``payerExternalRef``, which IS the Customer name, so the replay is held to exactly that debtor (a sale
@@ -266,7 +275,7 @@ def _lines_mismatch(
 
 def _line_mismatch(line: ExpectedLine, row: Mapping[str, object], full: bool) -> str | None:
 	"""``full`` = RT-377+ invoice: also no ERP-derived list price, discount or margin."""
-	sent = _sent_values_mismatch(line, row)
+	sent = _sent_values_mismatch(line, row) or _item_tax_mismatch(line, row)
 	if sent or not full:
 		return sent
 	return _adjustment_mismatch(line, row)
@@ -277,6 +286,14 @@ def _sent_values_mismatch(line: ExpectedLine, row: Mapping[str, object]) -> str 
 	text = (_text_mismatch(field, getattr(line, field), row) for field in _LINE_TEXT_FIELDS)
 	numbers = (_number_mismatch(field, getattr(line, field), row) for field in _LINE_NUMBER_FIELDS)
 	return next(filter(None, chain(text, numbers)), None)
+
+
+def _item_tax_mismatch(line: ExpectedLine, row: Mapping[str, object]) -> str | None:
+	"""ERPNext set or replaced the line's Item Tax Template on a VAT invoice (``None`` = exempt)."""
+	held = _text(row.get("item_tax_template")) or ""
+	if line.item_tax_template is None or held == line.item_tax_template:
+		return None
+	return f"item_tax_template {held!r} is not the sent {line.item_tax_template!r} (it can change the line's VAT)"
 
 
 def _text_mismatch(field: str, want: str | None, row: Mapping[str, object]) -> str | None:

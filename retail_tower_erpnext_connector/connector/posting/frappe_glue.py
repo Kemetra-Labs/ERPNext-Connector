@@ -105,13 +105,18 @@ from .uom import (
 	UnresolvedWarehouse,
 	UomMap,
 )
-from .vat_policy import UnsupportedTaxRows, VatRow, vat_from_invoice_rows, vat_from_template_rows
+from .vat_policy import (
+	SITE_TEMPLATE_TITLE,
+	UnsupportedTaxRows,
+	VatRow,
+	vat_from_invoice_rows,
+	vat_from_template_rows,
+)
 from .warehouse_policy import FrozenWarehouseRejected, assert_postable_warehouse
 
 _SALES_INVOICE = "Sales Invoice"
 # RT-1688: the per-tenant VAT switch is this template's ``disabled`` flag (provisioner/vat.py).
 _VAT_TEMPLATE_DOCTYPE = "Sales Taxes and Charges Template"
-_VAT_TEMPLATE_TITLE = "RT VAT 14% included"
 _TAX_ROW_FIELDS = ["charge_type", "account_head", "rate", "included_in_print_rate"]
 _SIGNAL_RECOVERED = "posting.recovered"
 
@@ -1747,7 +1752,7 @@ def _site_vat() -> VatRow | None:
 		return None
 	enabled = frappe.get_all(
 		_VAT_TEMPLATE_DOCTYPE,
-		filters={"company": company, "title": _VAT_TEMPLATE_TITLE, "disabled": 0},
+		filters={"company": company, "title": SITE_TEMPLATE_TITLE, "disabled": 0},
 		pluck="name",
 	)
 	if not enabled:

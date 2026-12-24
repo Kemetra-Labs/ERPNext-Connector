@@ -31,6 +31,8 @@ from decimal import Decimal, InvalidOperation
 
 from .contracts import PostingWorkItem
 
+# The site's Sales Taxes and Charges Template (``provisioner/vat.py``): its ``disabled`` flag IS the switch.
+SITE_TEMPLATE_TITLE = "RT VAT 14% included"
 CHARGE_TYPE = "On Net Total"
 DESCRIPTION = "VAT 14%"
 

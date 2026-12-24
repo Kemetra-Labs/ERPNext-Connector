@@ -19,7 +19,7 @@ fingerprint. It is composed with the Gate G5 index guard (``index_guard``), neve
 * a mapped UOM, Warehouse, Customer or Mode of Payment that is missing or disabled, or a mapped Mode of
   Payment without an account for ``default_company`` (ERPNext v15 ``get_bank_cash_account`` would
   throw for every tender sale), or a mapped group Warehouse (ERPNext rejects it on the invoice);
-* a tax source that would auto-apply a tax row to a Retail Tower invoice (D4);
+* a tax source that would add a tax row to a Retail Tower invoice, or change its VAT row's rate (D4);
 * a check this ERPNext minor cannot support (e.g. v15 < 15.67 has no Accounts Settings
   ``add_taxes_from_taxes_and_charges_template``), with an explicit message.
 
@@ -282,7 +282,7 @@ def _mapped_findings(snapshot: SiteSnapshot) -> list[str]:
 
 def _tax_findings(snapshot: SiteSnapshot) -> list[str]:
 	return [
-		f"tax would auto-apply to Retail Tower invoices (VAT deferred, D4): {source}"
+		f"ERPNext would change the tax of Retail Tower invoices (D4): {source}"
 		for source in snapshot.tax_sources
 	]
 

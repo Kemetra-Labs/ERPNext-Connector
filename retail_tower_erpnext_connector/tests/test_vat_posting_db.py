@@ -11,6 +11,8 @@ read-back, the Posting Log). It proves:
   with ERPNext's net + VAT = that total and the VAT credited to *Output VAT 14%* in a balanced GL;
 * a partial return of that sale carries the VAT row: the credit note equals the refund and reverses
   its share of the VAT;
+* an Item that carries its own Item Tax Template is reported by the site check, and its VAT sale or return is
+  refused with nothing left behind, whatever ``add_taxes_from_item_tax_template`` says (RTV-106);
 * a sale posted while the switch was off is returned WITHOUT tax after the switch is turned on (a
   credit note copies its original's treatment).
 
@@ -217,6 +219,11 @@ class TestVatPostingOnBench(unittest.TestCase):
 		return self._work_item(ref, "reversal", external_id, reversalOf=reversal)
 
 	def _post(self, work_item):
+		outcome, client = self._offer(work_item)
+		self.assertEqual(outcome, "posted", client.acks)
+		return frappe.get_doc("Sales Invoice", client.acks[-1]["documentRef"]["name"])
+
+	def _offer(self, work_item):
 		from retail_tower_erpnext_connector.connector.posting import frappe_glue
 		from retail_tower_erpnext_connector.connector.posting.frappe_store import FrappePostingLogStore
 		from retail_tower_erpnext_connector.connector.posting.tender import TenderModeMap
@@ -237,8 +244,22 @@ class TestVatPostingOnBench(unittest.TestCase):
 			tenders=TenderModeMap({"cash": "Cash"}),
 			correlation_id="rt1688-bench",
 		)
-		self.assertEqual(outcome, "posted", client.acks)
-		return frappe.get_doc("Sales Invoice", client.acks[-1]["documentRef"]["name"])
+		return outcome, client
+
+	def _give_item_its_own_tax(self, code):
+		template = frappe.get_doc(
+			{
+				"doctype": "Item Tax Template",
+				"title": "RTV-106 5%",
+				"company": self.company,
+				"taxes": [{"tax_type": self._vat_account(), "tax_rate": 5}],
+			}
+		).insert(ignore_permissions=True)
+		item = frappe.get_doc("Item", code)
+		item.append("taxes", {"item_tax_template": template.name})
+		item.save(ignore_permissions=True)
+		frappe.clear_cache()
+		return template.name
 
 	# ------------------------------------------------------------------ checks
 
@@ -302,6 +323,33 @@ class TestVatPostingOnBench(unittest.TestCase):
 		ret_tax = _d(ret.total_taxes_and_charges)
 		self._assert_split(ret, gl, "-10.49")
 		self.assertLess(ret_tax, 0)
+
+	def test_an_item_with_its_own_tax_is_reported_and_its_vat_sale_is_refused(self):
+		from retail_tower_erpnext_connector.connector.posting import compatibility_glue
+
+		self._switch(True)
+		sold = "POS-1688-0007"
+		self._post(self._work_item("16880000-0000-4000-8000-000000000007", "sale_post", sold))
+		template = self._give_item_its_own_tax("RT1688-A")
+		customers = {CUSTOMER}
+		for n, flag in enumerate((0, 1), start=5):
+			frappe.db.set_single_value("Accounts Settings", "add_taxes_from_item_tax_template", flag)
+			frappe.clear_cache()
+			with self.subTest(add_taxes_from_item_tax_template=flag):
+				sources = compatibility_glue._tax_sources(self.company, customers, {})
+				self.assertTrue(any(template in s for s in sources), sources)
+				external_id = f"POS-1688-000{n}"
+				outcome, client = self._offer(
+					self._work_item(f"16880000-0000-4000-8000-00000000000{n}", "sale_post", external_id)
+				)
+				self.assertEqual(outcome, "permanently_rejected", client.acks)
+				self.assertIn("item_tax_template", client.acks[-1]["reason"]["message"])
+				self.assertFalse(frappe.db.exists("Sales Invoice", {"rt_external_id": external_id}))
+				# a return of a sale posted before the assignment must not take the Item's rate either
+				ref = f"16880000-0000-4000-8000-00000000001{n}"
+				outcome, client = self._offer(self._return(ref, sold, "RT1688-A", "1", "10.49"))
+				self.assertEqual(outcome, "permanently_rejected", client.acks)
+				self.assertIn("item_tax_template", client.acks[-1]["reason"]["message"])
 
 	def test_a_sale_posted_with_the_switch_off_is_returned_without_tax(self):
 		self._switch(False)

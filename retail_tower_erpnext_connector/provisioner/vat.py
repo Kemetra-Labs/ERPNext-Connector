@@ -16,8 +16,8 @@ The step holds, for the site's single Company:
   ``included_in_print_rate`` 1, on that account. The template's ``disabled`` flag IS the switch: an
   enabled template means the tenant is VAT-registered and the posting builders add its row;
 * the zero-rate **Item Tax Template** ``RT VAT exempt`` on the same account, for the exempt or
-  zero-rated items the accountant names later (RT-1685 section 7). Assigning it to items is not
-  this step's job;
+  zero-rated items the accountant names later (RT-1685 section 7). Nothing uses it yet: do NOT assign it to
+  an Item or Item Group, because the compatibility check then pauses posting while VAT is on (RTV-106);
 * (version 2, RT-1692) an **Input VAT 14%** ledger account (``account_type`` Tax, rate 14) under the same
   *Duties and Taxes* group, and the **Purchase Taxes and Charges Template** ``RT VAT 14% purchase``: one
   row, ``On Net Total``, rate 14, **not** included in the print rate (a supplier's cost is net of VAT),

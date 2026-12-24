@@ -17,7 +17,9 @@ Tax sources (D4), per ERPNext v15 source (``accounts_controller.set_taxes_and_ch
 ``sales_invoice.set_pos_fields``, ``party.set_taxes``), for a server-side insert:
 
 * an Item Tax Template assigned to an Item or Item Group, while Accounts Settings
-  ``add_taxes_from_item_tax_template`` is on (the v15 default);
+  ``add_taxes_from_item_tax_template`` is on (the v15 default) or the site's VAT switch is on. The flag
+  only decides whether ERPNext ADDS a tax row; it puts the assigned template on the line either way, and
+  that template then replaces the rate of the VAT row the Connector sends (run on ERPNext v16.51);
 * a Sales Tax Rule that ERPNext's own evaluation (``party.set_taxes`` → ``get_tax_template``:
   customer, group, dates, disabled template...) applies to a mapped Customer, while
   ``add_taxes_from_taxes_and_charges_template`` is on;
@@ -38,6 +40,7 @@ import frappe
 
 from ..text import scrub
 from .compatibility_profile import REQUIRED_CUSTOM_FIELDS, MappedRecord, SiteSnapshot, drift_event, evaluate
+from .vat_policy import SITE_TEMPLATE_TITLE
 
 _SETTINGS = "Connector Settings"
 _LOGGER = "retail_tower_posting"
@@ -294,14 +297,15 @@ def _customer_contexts(customers: set[str]) -> list[_CustomerContext]:
 
 
 def _tax_sources(company: str | None, customers: set[str], pos: dict[str, str]) -> tuple[str, ...]:
-	"""Every source that would auto-apply a tax row to a Retail Tower invoice (D4)."""
+	"""Every source that would add a tax row to a Retail Tower invoice, or change its VAT row's rate (D4)."""
 	if not company:
 		return ()
 	# Address lookups only when a tax flag needs the customers' derived categories (re-check trivial).
-	needs_contexts = any(_accounts_flag(field) for field in _ACCOUNTS_FLAGS)
+	vat_on = _vat_switch_on(company)
+	needs_contexts = vat_on or any(_accounts_flag(field) for field in _ACCOUNTS_FLAGS)
 	contexts = _customer_contexts(customers) if needs_contexts else []
 	return (
-		*_item_tax_templates(company, contexts),
+		*_item_tax_templates(company, contexts, vat_on=vat_on),
 		*_tax_rules(company, contexts),
 		*_pos_profiles(pos),
 	)
@@ -318,14 +322,28 @@ def _default_templates(company: str) -> tuple[str, ...]:
 	)
 
 
-def _item_tax_templates(company: str, contexts: list[_CustomerContext]) -> list[str]:
+def _vat_switch_on(company: str) -> bool:
+	"""The site's VAT switch (RT-1688): the ``RT VAT 14% included`` template is enabled for the company."""
+	return bool(
+		frappe.get_all(
+			_TAXES_TEMPLATE,
+			filters={"company": company, "title": SITE_TEMPLATE_TITLE, "disabled": 0},
+			pluck="name",
+		)
+	)
+
+
+def _item_tax_templates(company: str, contexts: list[_CustomerContext], *, vat_on: bool) -> list[str]:
 	"""Item Tax assignments ERPNext v15 ``_get_item_tax_template`` can select today (Codex PR #67).
 
 	A row is selected only for the invoice's derived tax category (``cstr`` equality, so a blank row
 	category matches a blank customer category) and once ``valid_from`` has passed. The net-rate range
 	depends on each line's rate, unknown before pulling, so it is treated as applicable.
+
+	With the flag off and VAT off an assignment changes no amount, so it is not reported.
 	"""
-	if not _accounts_flag("add_taxes_from_item_tax_template"):
+	adds_rows = _accounts_flag("add_taxes_from_item_tax_template")
+	if not adds_rows and not vat_on:
 		return []
 	templates = frappe.get_all("Item Tax Template", filters={"disabled": 0, "company": company}, pluck="name")
 	if not templates:
@@ -344,10 +362,12 @@ def _item_tax_templates(company: str, contexts: list[_CustomerContext]) -> list[
 			if (row.get("tax_category") or "") in categories and _valid_by(row.get("valid_from"), today)
 		}
 	)
-	return [
-		f"Item Tax Template {name!r} on items (Accounts Settings add_taxes_from_item_tax_template)"
-		for name in assigned
-	]
+	reason = (
+		"VAT is on: it would replace the rate of the VAT row; remove it from the Item or Item Group"
+		if vat_on
+		else "Accounts Settings add_taxes_from_item_tax_template"
+	)
+	return [f"Item Tax Template {name!r} on items ({reason})" for name in assigned]
 
 
 def _valid_by(valid_from, today: str) -> bool:

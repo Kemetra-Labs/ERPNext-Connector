@@ -335,6 +335,29 @@ class TestTaxSources:
 		site["lists"]["Item Tax"] = [{"item_tax_template": "Item VAT", "parenttype": "Item"}]
 		assert load_glue(_Frappe(site)).read_snapshot(_Settings(), _MAPS).tax_sources == ()
 
+	@pytest.mark.parametrize(("vat_disabled", "reported"), [(0, True), (1, False)])
+	def test_with_every_auto_add_off_an_item_tax_template_is_reported_only_while_vat_is_on(
+		self, load_glue, vat_disabled, reported
+	):
+		# RTV-106: ERPNext v16 applies the Item's own template to the line whatever the flag says.
+		site = _site()
+		site["singles"][("Accounts Settings", "add_taxes_from_item_tax_template")] = 0
+		site["lists"]["Sales Taxes and Charges Template"] = [
+			{
+				"name": "RT VAT 14% included - RT",
+				"title": "RT VAT 14% included",
+				"disabled": vat_disabled,
+				"company": "RT Co",
+			}
+		]
+		site["lists"]["Item Tax Template"] = [{"name": "Item VAT", "disabled": 0, "company": "RT Co"}]
+		site["lists"]["Item Tax"] = [{"item_tax_template": "Item VAT", "parenttype": "Item Group"}]
+		sources = load_glue(_Frappe(site)).read_snapshot(_Settings(), _MAPS).tax_sources
+		assert [s for s in sources if "Item VAT" in s and "replace the rate of the VAT row" in s] == list(
+			sources
+		)
+		assert bool(sources) is reported
+
 	def test_a_tax_rule_that_applies_to_a_mapped_customer_is_reported(self, load_glue):
 		# Codex PR #67: ERPNext's own get_tax_template (via party.set_taxes) decides applicability.
 		site = _site()

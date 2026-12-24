@@ -192,3 +192,33 @@ class TestRepresentation:
 		assert rc.check_representation(expected, _persisted(payload, [ROW])) is None
 		actual = [{**ROW, "charge_type": "Actual"}]
 		assert "not a Retail Tower VAT row" in rc.check_representation(expected, _persisted(payload, actual))
+
+	@pytest.mark.parametrize("held", [None, ""])
+	def test_a_vat_line_without_an_item_tax_template_is_accepted(self, held):
+		payload = {**_sale(vat=VAT), "company": "RT"}
+		assert (
+			rc.check_representation(rc.expected_from_payload(payload), _with_item_tax(payload, held)) is None
+		)
+
+	def test_an_item_tax_template_erpnext_put_on_a_vat_line_is_a_mismatch(self):
+		# RTV-106: the total stays equal, only the VAT inside it changes.
+		payload = {**_sale(vat=VAT), "company": "RT"}
+		reason = rc.check_representation(
+			rc.expected_from_payload(payload), _with_item_tax(payload, "Item 5%")
+		)
+		assert reason.startswith("representation: line 1 item_tax_template 'Item 5%'")
+
+	def test_an_item_tax_template_is_not_compared_on_a_replay(self):
+		payload = {**_sale(vat=VAT), "company": "RT"}
+		expected = rc.expected_from_payload(payload, exempt=frozenset({"taxes"}))
+		assert rc.check_representation(expected, _with_item_tax(payload, "Item 5%")) is None
+
+	def test_an_item_tax_template_is_not_compared_without_a_tax_row(self):
+		payload = {**_sale(), "company": "RT"}
+		held = _with_item_tax(payload, "Item 5%", taxes=[])
+		assert rc.check_representation(rc.expected_from_payload(payload), held) is None
+
+
+def _with_item_tax(payload, template, taxes=(ROW,)):
+	items = [{**item, "item_tax_template": template} for item in payload["items"]]
+	return _persisted({**payload, "items": items}, list(taxes))
