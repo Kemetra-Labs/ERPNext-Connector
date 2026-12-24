@@ -411,6 +411,43 @@ def test_v1_transport_failure_is_retried_with_the_same_v1_key(frappe_stub):
 	assert len(_retry_state(frappe_stub)) == 0
 
 
+# --- RTV-108: the unit list goes only to a Backend-Core that takes it ----------------------------
+
+
+def _with_unit_list(fake, **pairs):
+	rows = [{"dp2_unit": k, "erpnext_uom": v} for k, v in pairs.items()]
+	fake.get_doc = lambda name: types.SimpleNamespace(uom_map=rows)
+
+
+def test_a_request_that_takes_the_unit_list_gets_it_on_the_first_window_only(frappe_stub):
+	_with_unit_list(frappe_stub, each="Nos")
+	dp2 = _Dp2([_page({**_wire(max_items=2), "acceptsUnitMap": True})])
+	posts = _tick(frappe_stub, dp2, _Reader(5))
+	assert _seqs(posts) == [0, 1, 2]
+	assert posts[0]["body"]["unitMap"] == [{"retailUnit": "each", "erpnextUom": "Nos"}]
+	assert all("unitMap" not in p["body"] for p in posts[1:])
+
+
+def test_a_v1_report_carries_the_unit_list_when_asked(frappe_stub):
+	_with_unit_list(frappe_stub, each="Nos")
+	dp2 = _Dp2([_page({**_wire(max_windows=None), "acceptsUnitMap": True})])
+	(post,) = _tick(frappe_stub, dp2, _Reader(3))
+	assert post["body"]["unitMap"] == [{"retailUnit": "each", "erpnextUom": "Nos"}]
+
+
+def test_an_older_backend_never_receives_the_unit_list(frappe_stub):
+	_with_unit_list(frappe_stub, each="Nos")
+	(post,) = _tick(frappe_stub, _Dp2([_page(_wire())]), _Reader(3))
+	assert "unitMap" not in post["body"]
+
+
+def test_a_unit_list_that_cannot_be_read_does_not_stop_the_report(frappe_stub):
+	_with_unit_list(frappe_stub, each="")
+	(post,) = _tick(frappe_stub, _Dp2([_page({**_wire(), "acceptsUnitMap": True})]), _Reader(3))
+	assert "unitMap" not in post["body"]
+	assert len(_events(frappe_stub, "unit_map.unreadable")) == 1
+
+
 # --- RT-883: the cursor and the retry set survive a cache flush ----------------------------------
 
 

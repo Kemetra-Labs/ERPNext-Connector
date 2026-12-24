@@ -23,43 +23,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
-
-class ConfigError(Exception):
-	"""A Connector Settings row is malformed (blank field or duplicate key) — fail loud."""
-
-
-def _row_get(row: object, field: str) -> str:
-	"""Read ``field`` from a child-table row (dict-like or attr-like), as a stripped string."""
-	if isinstance(row, Mapping):
-		value = row.get(field)
-	else:  # a Frappe Document row exposes fields as attributes
-		value = getattr(row, field, None)
-	return "" if value is None else str(value).strip()
-
-
-def _parse_pairs(rows: Iterable | None, key_field: str, value_field: str, label: str) -> dict[str, str]:
-	"""Parse child rows into a ``{key: value}`` dict; raise on a blank field or duplicate key."""
-	out: dict[str, str] = {}
-	for row in rows or []:
-		key = _row_get(row, key_field)
-		value = _row_get(row, value_field)
-		if not key or not value:
-			raise ConfigError(
-				f"{label} row is incomplete: {key_field}={key!r}, {value_field}={value!r} "
-				"(both are required — fix the Connector Settings row, do not leave it half-filled)"
-			)
-		if key in out:
-			raise ConfigError(
-				f"{label} has a duplicate {key_field}={key!r} — ambiguous mapping "
-				"(remove the duplicate row; the connector never silently picks last-wins)"
-			)
-		out[key] = value
-	return out
-
-
-def parse_uom_map(rows: Iterable | None) -> dict[str, str]:
-	"""Child rows ``{dp2_unit, erpnext_uom}`` → ``{unit: uom}`` for :class:`uom.UomMap`."""
-	return _parse_pairs(rows, "dp2_unit", "erpnext_uom", "UOM map")
+from ..settings_rows import ConfigError, parse_pairs
+from ..unit_map import parse_uom_map as parse_uom_map  # the same list the stock reports send (RTV-108)
 
 
 def parse_warehouse_map(rows: Iterable | None) -> dict[str, dict]:
@@ -71,7 +36,7 @@ def parse_warehouse_map(rows: Iterable | None) -> dict[str, dict]:
 	stores would post both stores' stock into one Bin, so it is a config error naming the stores.
 	Names compare case-insensitively: Frappe document names are case-insensitive on MariaDB.
 	"""
-	pairs = _parse_pairs(rows, "store_id", "warehouse", "warehouse map")
+	pairs = parse_pairs(rows, "store_id", "warehouse", "warehouse map")
 	stores_by_warehouse: dict[str, list[str]] = {}
 	first_spelling: dict[str, str] = {}
 	for store, name in pairs.items():
@@ -90,7 +55,7 @@ def parse_warehouse_map(rows: Iterable | None) -> dict[str, dict]:
 
 def parse_store_customer_map(rows: Iterable | None) -> dict[str, str]:
 	"""Child rows ``{store_id, customer}`` → ``{store_id: customer}`` for the customer map (F-009)."""
-	return _parse_pairs(rows, "store_id", "customer", "store→customer map")
+	return parse_pairs(rows, "store_id", "customer", "store→customer map")
 
 
 def parse_tender_mode_map(rows: Iterable | None) -> dict[str, str]:
@@ -102,7 +67,7 @@ def parse_tender_mode_map(rows: Iterable | None) -> dict[str, str]:
 	"""
 	from .contracts import TENDER_METHODS
 
-	pairs = _parse_pairs(rows, "tender_method", "mode_of_payment", "tender map")
+	pairs = parse_pairs(rows, "tender_method", "mode_of_payment", "tender map")
 	unknown = sorted(set(pairs) - TENDER_METHODS)
 	if unknown:
 		raise ConfigError(

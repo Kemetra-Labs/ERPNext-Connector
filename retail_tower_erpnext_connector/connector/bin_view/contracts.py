@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 019 stock-view (Bin) contract.
 
-These mirror Data-Pulse-2's ``stock-view.yaml`` (pinned to 1.4.0-draft, RT-875) 1:1. The
+These mirror Data-Pulse-2's ``stock-view.yaml`` (1.6.0-draft) 1:1. The
 contract is DP2-owned and read-only (Principle I/IV) — these DTOs CITE it, never re-derive it.
 
 Wire shapes consumed/produced here:
@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+from ..unit_map import UnitMapEntry
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,8 @@ class BinViewRequest:
 	run_ref: str
 	item_window: BinViewItemWindow
 	item_cursor: str
+	# v1.6 (RTV-108): the report may carry ``unitMap``. Absent = a Backend-Core that would refuse it.
+	accepts_unit_map: bool = False
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> BinViewRequest:
@@ -98,11 +102,12 @@ class BinViewRequest:
 			run_ref=str(wire["runRef"]),
 			item_window=BinViewItemWindow.from_wire(wire["itemWindow"]),  # type: ignore[arg-type]
 			item_cursor=str(wire["itemCursor"]),
+			accepts_unit_map=wire.get("acceptsUnitMap") is True,
 		)
 
 	def to_wire(self) -> dict[str, object]:
 		"""The pulled wire shape (round-trips through :meth:`from_wire`)."""
-		return {
+		wire: dict[str, object] = {
 			"requestRef": self.request_ref,
 			"storeId": self.store_id,
 			"erpnextWarehouseRef": self.erpnext_warehouse_ref,
@@ -110,6 +115,9 @@ class BinViewRequest:
 			"itemWindow": self.item_window.to_wire(),
 			"itemCursor": self.item_cursor,
 		}
+		if self.accepts_unit_map:
+			wire["acceptsUnitMap"] = True
+		return wire
 
 
 # stock-view 1.4 ``BinEntryTracking.batches`` maxItems: at most 200 Batches per Item and warehouse.
@@ -214,12 +222,14 @@ class BinViewSnapshotReport:
 	"""019 ``BinViewSnapshotReport`` — the connector's point-in-time Bin snapshot.
 
 	``window`` is set only for a v1.2 connector-paged report; a v1 report carries no
-	``window`` key on the wire at all (v1 compatibility (iii)).
+	``window`` key on the wire at all (v1 compatibility (iii)). ``unit_map`` (v1.6, RTV-108) is one
+	list per read attempt, on its first window only; ``None`` sends no key.
 	"""
 
 	entries: tuple[BinEntry, ...]
 	read_at: str
 	window: BinViewReportWindow | None = None
+	unit_map: tuple[UnitMapEntry, ...] | None = None
 
 	def to_wire(self) -> dict[str, object]:
 		wire: dict[str, object] = {
@@ -228,6 +238,8 @@ class BinViewSnapshotReport:
 		}
 		if self.window is not None:
 			wire["window"] = self.window.to_wire()
+		if self.unit_map is not None:
+			wire["unitMap"] = [e.to_wire() for e in self.unit_map]
 		return wire
 
 

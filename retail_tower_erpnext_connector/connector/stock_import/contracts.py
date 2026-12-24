@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Retail Tower OS and contributors
 # For license information, please see license.txt
 
-"""Frozen read-models for Backend-Core's ``stock-import.yaml`` 1.1.0-draft (RT-1286, RT-1396).
+"""Frozen read-models for Backend-Core's ``stock-import.yaml`` 1.2.0-draft (RT-1286, RT-1396, RTV-108).
 
 The contract is Backend-Core-owned and read-only (Principle I/IV): these DTOs CITE it, never
 re-derive it. Wire shapes consumed and produced here:
@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+from ..unit_map import UnitMapEntry
 
 
 def _opt_str(value: object) -> str | None:
@@ -79,6 +81,8 @@ class StockImportRequest:
 	overlap_seconds: int
 	max_rows: int
 	item_cursor: str
+	# 1.2 (RTV-108): the report may carry ``unitMap``. Absent = a Backend-Core that would refuse it.
+	accepts_unit_map: bool = False
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> StockImportRequest:
@@ -100,11 +104,12 @@ class StockImportRequest:
 			overlap_seconds=int(wire["overlapSeconds"]),  # type: ignore[arg-type]
 			max_rows=max_rows,
 			item_cursor=str(wire["itemCursor"]),
+			accepts_unit_map=wire.get("acceptsUnitMap") is True,
 		)
 
 	def to_wire(self) -> dict[str, object]:
 		"""The pulled wire shape (round-trips through :meth:`from_wire`)."""
-		return {
+		wire: dict[str, object] = {
 			"requestRef": self.request_ref,
 			"runRef": self.run_ref,
 			"pageSeq": self.page_seq,
@@ -116,6 +121,9 @@ class StockImportRequest:
 			"maxRows": self.max_rows,
 			"itemCursor": self.item_cursor,
 		}
+		if self.accepts_unit_map:
+			wire["acceptsUnitMap"] = True
+		return wire
 
 
 @dataclass(frozen=True)
@@ -192,15 +200,20 @@ class StockImportReport:
 	exhausted: bool
 	read_at: str
 	refusal: StockImportRefusal | None = None
+	# 1.2 (RTV-108): the site's unit list; ``None`` sends no key.
+	unit_map: tuple[UnitMapEntry, ...] | None = None
 
 	def to_wire(self) -> dict[str, object]:
-		return {
+		wire: dict[str, object] = {
 			"rows": [row.to_wire() for row in self.rows],
 			"readThrough": None if self.read_through is None else self.read_through.to_wire(),
 			"exhausted": self.exhausted,
 			"readAt": self.read_at,
 			"refusal": None if self.refusal is None else self.refusal.to_wire(),
 		}
+		if self.unit_map is not None:
+			wire["unitMap"] = [e.to_wire() for e in self.unit_map]
+		return wire
 
 
 @dataclass(frozen=True)

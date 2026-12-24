@@ -50,6 +50,7 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Protocol
 
+from ..unit_map import UnitMapEntry
 from .contracts import (
 	MAX_BATCHES_PER_ENTRY,
 	BinEntry,
@@ -266,6 +267,7 @@ def build_report(
 	read_at: str,
 	window: BinViewReportWindow | None = None,
 	tracking: dict[str, BinEntryTracking] | None = None,
+	unit_map: tuple[UnitMapEntry, ...] | None = None,
 ) -> BinViewSnapshotReport:
 	"""Build the snapshot report (or one window of it) from raw Bin rows — pure, no valuation.
 
@@ -290,7 +292,7 @@ def build_report(
 		)
 		for b in bins
 	)
-	return BinViewSnapshotReport(entries=entries, read_at=read_at, window=window)
+	return BinViewSnapshotReport(entries=entries, read_at=read_at, window=window, unit_map=unit_map)
 
 
 def build_tracking(item_codes: list[str], read: RawTrackingRead) -> dict[str, BinEntryTracking]:
@@ -405,12 +407,14 @@ def process_request(
 	attempt_ref_factory: Callable[[], str] = new_attempt_ref,
 	deadline: AttemptDeadline | None = None,
 	tracking_reader: TrackingReader | None = None,
+	unit_map: tuple[UnitMapEntry, ...] | None = None,
 ) -> ReportResult:
 	"""Read the warehouse's Bin for one request and report it to DP2 (v1 or paged).
 
 	Dispatches on ``itemWindow.maxWindows``: ``> 1`` → :func:`process_paged_request` (with the
 	optional ``deadline``); absent or 1 → the unchanged v1 single-window path
 	(:func:`process_v1_request`). ``tracking_reader`` set → every entry carries 1.4 ``tracking``.
+	``unit_map`` set → the report (its first window) carries the 1.6 ``unitMap``.
 	"""
 	if request.item_window.is_paged:
 		return process_paged_request(
@@ -421,9 +425,15 @@ def process_request(
 			attempt_ref_factory=attempt_ref_factory,
 			deadline=deadline,
 			tracking_reader=tracking_reader,
+			unit_map=unit_map,
 		)
 	return process_v1_request(
-		request, client=client, reader=reader, clock=clock, tracking_reader=tracking_reader
+		request,
+		client=client,
+		reader=reader,
+		clock=clock,
+		tracking_reader=tracking_reader,
+		unit_map=unit_map,
 	)
 
 
@@ -434,6 +444,7 @@ def process_v1_request(
 	reader: BinReader,
 	clock: Clock,
 	tracking_reader: TrackingReader | None = None,
+	unit_map: tuple[UnitMapEntry, ...] | None = None,
 ) -> ReportResult:
 	"""v1: read the warehouse's Bin for one request and report the snapshot to DP2.
 
@@ -467,7 +478,7 @@ def process_v1_request(
 			bins=bins,
 			chunk_size=max_items,
 		)
-	report = build_report(bins, read_at=read_at, tracking=tracking)
+	report = build_report(bins, read_at=read_at, tracking=tracking, unit_map=unit_map)
 	return client.report_snapshot(
 		request.request_ref,
 		report,
@@ -484,6 +495,7 @@ def process_paged_request(
 	attempt_ref_factory: Callable[[], str] = new_attempt_ref,
 	deadline: AttemptDeadline | None = None,
 	tracking_reader: TrackingReader | None = None,
+	unit_map: tuple[UnitMapEntry, ...] | None = None,
 ) -> ReportResult:
 	"""v1.2: one read attempt, reported as windows 0..N (``maxWindows > 1``).
 
@@ -534,6 +546,7 @@ def process_paged_request(
 			read_at=read_at,
 			window=BinViewReportWindow(attempt_ref=attempt_ref, window_seq=seq, is_final=(seq == last_seq)),
 			tracking=tracking,
+			unit_map=unit_map if seq == 0 else None,
 		)
 		result = client.report_snapshot(
 			request.request_ref,

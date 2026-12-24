@@ -56,6 +56,7 @@ import base64
 import json
 import time
 import zlib
+from dataclasses import replace
 
 import frappe
 
@@ -63,6 +64,7 @@ from ..observability.sentry_client import capture_tick_error, report_unhandled
 from ..request_id import new_request_id
 from ..text import scrub
 from ..tick_summary import TickSummary, queue_wait_seconds, rq_enqueued_at
+from ..unit_map import load_unit_map
 from .reader import read_report
 from .transport import ReportConflict, ReportNotFound, ReportRejected, SnapshotRequired, StockImportClient
 
@@ -203,6 +205,10 @@ def _read_and_report(client, source, clock, request) -> bool:
 	"""Read, store pending, send; True when the request has a definite outcome."""
 	try:
 		report = read_report(source, request, read_at=clock.now_iso())
+		if request.accepts_unit_map:
+			# RTV-108: never send without the list. A recorded unit mismatch is final, so a settings
+			# row that is wrong for a minute would leave those rows out of stock for good.
+			report = replace(report, unit_map=load_unit_map())
 	except Exception as exc:  # ERPNext read failure: retry the read next tick, up to a bound
 		return _read_failed(request, exc)
 	pending = {"requestRef": request.request_ref, "itemCursor": request.item_cursor, "body": report.to_wire()}

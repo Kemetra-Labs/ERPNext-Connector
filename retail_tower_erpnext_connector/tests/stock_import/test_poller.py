@@ -281,6 +281,34 @@ def test_reports_each_request_and_advances_the_cursor(frappe_stub):
 	assert len(_events(frappe_stub, "stock_import.report.recorded")) == 2
 
 
+@pytest.mark.parametrize("asked", [True, False])
+def test_the_unit_list_goes_only_to_a_backend_that_asks_for_it(frappe_stub, asked):
+	"""RTV-108: an older Backend-Core refuses an unknown body field, so it never gets one."""
+	rows = [{"dp2_unit": "each", "erpnext_uom": "Nos"}]
+	frappe_stub.get_doc = lambda name: types.SimpleNamespace(uom_map=rows)
+	wire = {**_wire(), "acceptsUnitMap": True} if asked else _wire()
+	backend = _Backend([{"items": [wire], "cursor": "c-1", "next_page_token": None}])
+	_poller(frappe_stub, backend).run_stock_import_poll()
+	(post,) = backend.posts
+	assert post["body"].get("unitMap") == ([{"retailUnit": "each", "erpnextUom": "Nos"}] if asked else None)
+
+
+def test_a_unit_list_that_cannot_be_read_holds_the_report(frappe_stub):
+	"""RTV-108: a page sent without the list would record its rows as unit mismatches for good."""
+	rows = [{"dp2_unit": "each", "erpnext_uom": "Nos"}, {"dp2_unit": "each", "erpnext_uom": "Box"}]
+	frappe_stub.get_doc = lambda name: types.SimpleNamespace(uom_map=rows)
+	page = {"items": [{**_wire(), "acceptsUnitMap": True}], "cursor": "c-1", "next_page_token": None}
+	backend = _Backend([page, page])
+	poller = _poller(frappe_stub, backend)
+	poller.run_stock_import_poll()
+	assert backend.posts == [] and _cursor(poller) is None
+	assert _events(frappe_stub, "stock_import.read.failed")
+	rows.pop()  # the operator corrects the list
+	poller.run_stock_import_poll()
+	(post,) = backend.posts
+	assert post["body"]["unitMap"] == [{"retailUnit": "each", "erpnextUom": "Nos"}]
+
+
 def test_cursor_is_saved_only_after_the_pending_body_is_cleared(frappe_stub):
 	backend = _Backend([_page(_REF)], posts=[ConnectionError("down")])
 	poller = _poller(frappe_stub, backend)

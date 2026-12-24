@@ -56,6 +56,9 @@ RT-918: every attempt asks :func:`_tracking_reader` whether the site's release s
 (``frappe_glue.TRACKING_SWITCH``, default off) is on; only then does each entry carry the
 stock-view 1.4 ``tracking`` evidence.
 
+RTV-108: when the request says ``acceptsUnitMap``, the report carries the site's unit list
+(:mod:`..unit_map`), read per attempt.
+
 This is the composition root; it imports ``frappe`` and the glue, so it is validated on
 a bench, not locally (standing-rules §6). The pure pull/report/quantize/retry logic lives in
 ``transport.py`` + ``worker.py`` + ``retry.py`` (unit-tested locally); this is the thin frappe
@@ -75,6 +78,7 @@ from ..observability.sentry_client import report_unhandled
 from ..request_id import new_request_id
 from ..text import scrub
 from ..tick_summary import TickSummary, queue_wait_seconds, rq_enqueued_at
+from ..unit_map import read_unit_map
 from . import worker
 from .contracts import BinViewRequest
 from .retry import ABANDONED, RetrySet
@@ -496,6 +500,7 @@ def _attempt(io: _Io, request, *, deadline=None, retried: bool = False) -> _Outc
 			clock=io.clock,
 			deadline=deadline,
 			tracking_reader=_tracking_reader(),
+			unit_map=read_unit_map(_LOGGER) if request.accepts_unit_map else None,
 		)
 	except WindowSequenceConflict as exc:
 		if exc.window_seq != 0:
