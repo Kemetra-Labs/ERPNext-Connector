@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.22.0-draft, including the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.23.0-draft, including the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -656,6 +656,14 @@ def _parse_warehouse_ref(raw: object, where: str = "Sale.warehouseRef") -> dict 
 	if not isinstance(name, str) or not name:
 		raise ValueError(f"{where}.name must be a non-empty string, got {name!r}")
 	return {"doctype": "Warehouse", "name": name}
+
+
+def _parse_site_timezone(raw: object) -> str | None:
+	if raw is None:
+		return None
+	if not isinstance(raw, str) or not raw:
+		raise ValueError(f"siteTimezone must be a time zone name, got {raw!r}")
+	return raw
 
 
 def _parse_resolution_version(raw: object) -> int | None:
@@ -1813,6 +1821,8 @@ class PostingWorkItem:
 	# RT-1703: the body of an opening kind (``sale`` is then None).
 	opening_stock: OpeningStockPosting | None = None
 	opening_ledger: OpeningLedgerPosting | None = None
+	# RTV-70: the site's zone at a count's approval (1.23.0-draft); None from an older Backend-Core.
+	site_timezone: str | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> PostingWorkItem:
@@ -1861,6 +1871,7 @@ class PostingWorkItem:
 			purchase_return=parsed.get("purchaseReturn"),  # type: ignore[arg-type]
 			opening_stock=parsed.get("openingStock"),  # type: ignore[arg-type]
 			opening_ledger=parsed.get("openingLedger"),  # type: ignore[arg-type]
+			site_timezone=_parse_site_timezone(wire.get("siteTimezone")),
 		)
 
 	@property

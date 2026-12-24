@@ -169,10 +169,10 @@ def _doc(**kw) -> cf.ExistingCount:
 	return cf.ExistingCount(**{**base, **kw})
 
 
-def _run(item=None, port=None, store=None, uom_map=None):
+def _run(item=None, port=None, store=None, uom_map=None, site_tz=_CAIRO):
 	port, store, client = port or _Port(), store or _Store(), _Client()
 	outcome = cf.post_count_work_item(
-		item or _item(), client=client, store=store, port=port, site_tz=_CAIRO, uom_map=uom_map or _UOMS
+		item or _item(), client=client, store=store, port=port, site_tz=site_tz, uom_map=uom_map or _UOMS
 	)
 	return outcome, client, port, store
 
@@ -456,6 +456,86 @@ class TestCostRecalculation:
 		port.docs, port.recalculation = [_doc()], self._WAITING
 		assert _run(port=port)[0] == "posted"
 		assert port.submitted == []
+
+
+class TestTimeZoneOfTheApproval:
+	"""RTV-70: the count is dated in the zone its approval was checked against, never in one set afterwards."""
+
+	def _approved_in(self, zone: str, lines: list[dict] | None = None) -> c.PostingWorkItem:
+		wire = _wire(lines or [_line_wire(1, _PAIR, "7"), _line_wire(2, _ITEM2, "0", "Strip")])
+		return c.PostingWorkItem.from_wire({**wire, "siteTimezone": zone})
+
+	def test_the_same_zone_posts_as_before(self):
+		outcome, _, port, _ = _run(self._approved_in(_CAIRO))
+		assert outcome == "posted"
+		assert port.submitted[0]["posting_time"] == "11:30:00.000001"
+
+	def test_without_the_field_the_zone_of_the_site_is_used(self):
+		outcome, _, port, _ = _run(site_tz="Asia/Dubai")  # an older Backend-Core
+		assert outcome == "posted"
+		assert port.submitted[0]["posting_time"] == "13:30:00.000001"
+
+	@pytest.mark.parametrize("live", ["Asia/Dubai", "Europe/Athens"])
+	def test_a_site_zone_changed_after_the_approval_creates_nothing_and_says_what_to_do(self, live):
+		# Athens keeps Cairo's time in November: another name is still a change, its summer time differs.
+		port = _Port()
+		port.recalculation = cf.CostRecalculation("REPOST-1", failed=False)
+		outcome, client, _, _ = _run(self._approved_in(_CAIRO), port, site_tz=live)
+		assert outcome == "permanently_rejected"
+		assert port.submitted == [] and port.recalculations_started == 0
+		reason = _ack(client)["reason"]
+		assert reason["category"] == "other"
+		assert reason["message"].startswith("site_timezone_changed: ")
+		assert live in reason["message"] and _CAIRO in reason["message"]
+		assert "count again" in reason["message"]
+
+	def test_a_chunk_with_nothing_to_adjust_is_refused_too(self):
+		# At its target now, but a sale dated in the other zone can still land on the wrong side of it.
+		item = self._approved_in(_CAIRO, [_line_wire(1, _PAIR, "10")])
+		outcome, _, _, _ = _run(item, site_tz="Asia/Dubai")
+		assert outcome == "permanently_rejected"
+
+	def test_a_posted_document_found_after_the_change_needs_a_person_and_is_never_confirmed(self):
+		port = _Port()
+		port.docs = [_doc()]
+		outcome, client, _, store = _run(self._approved_in(_CAIRO), port, site_tz="Asia/Dubai")
+		assert outcome == "reconciliation_required"
+		ack = _ack(client)
+		assert ack["documentRef"]["name"] == "MAT-RECO-2026-00017"
+		assert ack["reason"]["message"].startswith("site_timezone_changed: ")
+		assert port.submitted == [] and store.recorded == {}
+
+	@pytest.mark.parametrize(
+		"doc",
+		[
+			{"docstatus": 0, "failure": "NegativeStockError"},
+			{"docstatus": 2},
+			{"posting_time": "13:30:00.000001"},  # an older Connector dated it in the new zone
+		],
+	)
+	def test_any_other_document_found_after_the_change_names_the_change_and_its_own_problem(self, doc):
+		port = _Port()
+		port.docs = [_doc(**doc)]
+		outcome, client, _, _ = _run(self._approved_in(_CAIRO), port, site_tz="Asia/Dubai")
+		assert outcome == "reconciliation_required"
+		message = _ack(client)["reason"]["message"]
+		assert message.startswith("site_timezone_changed: ")
+		assert "MAT-RECO-2026-00017 is " in message
+
+	def test_a_posted_document_is_echoed_when_the_zone_did_not_change(self):
+		port = _Port()
+		port.docs = [_doc()]
+		assert _run(self._approved_in(_CAIRO), port)[0] == "posted"
+
+	def test_a_draft_someone_is_submitting_is_left_alone(self):
+		port = _Port()
+		port.docs = [_doc(docstatus=0, in_flight=True)]
+		assert _run(self._approved_in(_CAIRO), port, site_tz="Asia/Dubai")[0] == "failed_transient"
+
+	@pytest.mark.parametrize("zone", ["", 7, ["Africa/Cairo"]])
+	def test_a_malformed_zone_is_a_parse_error(self, zone):
+		with pytest.raises(ValueError):
+			self._approved_in(zone)
 
 
 class TestDraftAwareIdempotency:

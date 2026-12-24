@@ -13,6 +13,9 @@ What the leg guarantees (RT-292 comments 17219/17223/17224, Confluence 78938114 
     never a valuation rate (the payload has no rate field at all);
   - the posting datetime is the work item's frozen Count Cut plus one microsecond, converted to the
     site timezone; there is no fallback to "now";
+  - that is the site timezone of the count's APPROVAL (RTV-70). When the site uses another one by now, its sales
+    are dated in it, so the count would land on the wrong side of some: nothing is created
+    (``site_timezone_changed``), and a document found is left to a person, never confirmed;
   - exactly once: the provenance key ``rt_source_system`` / ``rt_external_id`` on the Stock
     Reconciliation is looked up across Draft, submitted AND cancelled documents before anything is
     created. A submitted match is echoed; an in-flight Draft is never resubmitted (``failed_transient``);
@@ -66,6 +69,9 @@ _ACK_CATEGORY = {
 	"back_dated_permission": "other",
 	"provenance_conflict": "other",
 }
+
+# RTV-70: Backend-Core reads this code at the start of the ack message to tell the shop to count again.
+_SITE_TIMEZONE_CHANGED = "site_timezone_changed"
 
 
 class CountTransient(Exception):
@@ -203,6 +209,18 @@ def site_stamp(posting_datetime: str, site_tz: str) -> SiteStamp:
 	except (ZoneInfoNotFoundError, ValueError) as exc:
 		raise ValueError(f"unknown ERPNext site timezone {site_tz!r}") from exc
 	return SiteStamp(local.date().isoformat(), format_time(local.time()))
+
+
+def zone_change(approved: str | None, live: str) -> str | None:
+	"""Why a count approved under another site timezone cannot be trusted any more, or ``None``. Names are compared,
+	not offsets: two zones that agree today may differ on the day of a sale."""
+	if approved is None or approved == live:
+		return None
+	return (
+		f"{_SITE_TIMEZONE_CHANGED}: the time zone of the ERPNext site was {approved} when this count was approved and is "
+		f"{live} now. Make the time zones of the store and ERPNext the same, then count again; Retail Tower shows when "
+		"counting is possible"
+	)
 
 
 def chunk_shape_problem(work_item: PostingWorkItem) -> str | None:
@@ -559,15 +577,17 @@ def _post(
 	problem = chunk_shape_problem(work_item)
 	if problem:
 		return acker.rejected("validation", f"invalid_shape: {problem}")
+	live_tz, uom_map = env
 	try:
-		stamp = site_stamp(count.posting_datetime, env[0])
+		stamp = site_stamp(count.posting_datetime, work_item.site_timezone or live_tz)
 	except ValueError as exc:
 		return acker.rejected("validation", f"invalid_shape: {exc}")
 	if not port.indexes_ready():
 		return acker.transient()  # the unique provenance index is absent: pause, never post unguarded
 	company = port.company()
-	plan = _plan_lines(count, port, stamp, company, env[1])
-	return _decide(work_item, acker, store, port, (count, stamp, plan, company))
+	plan = _plan_lines(count, port, stamp, company, uom_map)
+	moved = zone_change(work_item.site_timezone, live_tz)
+	return _decide(work_item, acker, store, port, (count, stamp, plan, company), moved)
 
 
 def _recalculation_first(
@@ -597,13 +617,18 @@ def _decide(
 	store: IdempotencyStore,
 	port: CountErpPort,
 	ctx: tuple[CountPosting, SiteStamp, _Plan, str],
+	moved: str | None,
 ) -> str:
 	count, stamp, plan, company = ctx
 	accepted = [*plan.to_post, *plan.noop]
 	docs = port.existing_documents(work_item.source_system, work_item.external_id)
 	decision = classify_existing(docs, stamp, accepted)
+	if moved and decision.action in ("echo", "reconcile"):
+		decision = Decision("reconcile", decision.document, f"{moved}. {decision.message}".strip())
 	if decision.action != "proceed":
 		return _existing(work_item, acker, store, port, decision, plan)
+	if moved:
+		return acker.rejected("other", moved)
 	held = _recalculation_first(acker, port, stamp, plan, {line.item_code for line in count.lines})
 	if held:
 		return held
