@@ -8,6 +8,8 @@ the Connector's own work items (``frappe_glue.post_work_item``, as the poller se
 
 * opening stock, then a sale: cost of goods sold is the opening price, not the Item's own valuation rate and not
   the price of a later receipt; Temporary Opening is untouched; a replay creates nothing;
+* a sale, a stock count, then the goods come back: a return or a void posts at its own time, so it adds to the
+  counted quantity (RTV-142);
 * opening stock, then a count increase: the extra units enter at the opening price against the Company's stock
   adjustment account, never against Temporary Opening, and the next sale is still costed at the opening price;
 * the same after the opening stock was sold out;
@@ -255,6 +257,51 @@ class TestTradingOnOpeningStockOnBench(unittest.TestCase):
 		key = f"count:{session}" + (f":{chunk}" if chunk_count > 1 else "")
 		return self._post("inventory_count", key, body, business_date=business_date)
 
+	def _bring_back(self, sale_number, kind, recorded_at=None, business_date=None):
+		"""A ``void`` or ``return`` of the one unit ``_sell`` sold at 20.00 on the cutover day. Without
+		``recorded_at`` it is what an older Backend-Core sends: no time of its own."""
+		key = f"POS-RTV31-{sale_number:04d}"
+		reversal = {"sourceSystem": "pos-pulse", "externalId": key, "reversalKind": kind}
+		if recorded_at:
+			reversal.update(recordedAt=recorded_at, businessDate=business_date)
+		line_ref = f"0d310400-0000-7000-8000-0000000020{sale_number:02d}"
+		if kind == "return":
+			reversal["returnLines"] = [
+				{"lineRef": line_ref, "quantity": "1", "lineAmount": "20.00", "taxAmount": None}
+			]
+			reversal["refundTenders"] = [{"method": "cash", "amount": "20.00"}]
+		sale = {
+			"saleRef": f"0d310400-0000-7000-8000-0000000010{sale_number:02d}",
+			"storeId": STORE,
+			"currencyCode": self.currency,
+			"posTotal": "20.00",
+			"occurredAt": f"{CUTOVER}T10:00:00Z",
+			"businessDate": CUTOVER,
+			"sourceSystem": "pos-pulse",
+			"externalId": key,
+			"lines": [
+				{
+					"lineRef": line_ref,
+					"lineName": ITEM,
+					"unitPrice": "20.00",
+					"currencyCode": self.currency,
+					"quantity": "1",
+					"lineAmount": "20.00",
+					"taxAmount": None,
+					"unit": "each",
+					"erpnextItemRef": {"doctype": "Item", "name": ITEM},
+				}
+			],
+			"tenders": [{"method": "cash", "amount": "20.00"}],
+		}
+		body = {
+			# a reversal carries its sale's externalId but is a work item of its own
+			"workItemRef": str(uuid.uuid5(uuid.NAMESPACE_URL, f"reversal:{key}")),
+			"sale": sale,
+			"reversalOf": reversal,
+		}
+		return self._posted("reversal", key, body)
+
 	def _receive(self, quantity, rate, business_date, code=ITEM, posting_time="08:00:00"):
 		doc = frappe.get_doc(
 			{
@@ -309,6 +356,38 @@ class TestTradingOnOpeningStockOnBench(unittest.TestCase):
 
 	def _assert_only_the_opening_moved_temporary_opening(self, opening_value):
 		self.assertEqual(self._balance(self.temporary) - self.temporary_before, -Decimal(opening_value))
+
+	# ------------------------------------------------------------------ goods that come back after a count
+
+	def _sold_then_counted(self):
+		"""10 in, 1 sold on 1 June, then a count on 10 June finds 7 on the shelf."""
+		self._open((ITEM, "10", "12.5"))
+		self._sell(1, ITEM, "1")
+		self.assertEqual(self._count(1, (ITEM, "7"))[0], "posted")
+		self.assertEqual(self._bin(ITEM)[0], 7)
+
+	def _posting_date(self, invoice):
+		return str(frappe.db.get_value("Sales Invoice", invoice, "posting_date"))
+
+	def test_a_return_after_a_count_adds_to_the_counted_quantity(self):
+		self._sold_then_counted()
+		note = self._bring_back(1, "return", "2026-06-12T09:00:00Z", "2026-06-12")
+		self.assertEqual(self._bin(ITEM)[0], 8)
+		self.assertEqual(self._posting_date(note), "2026-06-12")
+
+	def test_a_void_after_a_count_adds_to_the_counted_quantity(self):
+		self._sold_then_counted()
+		note = self._bring_back(1, "void", "2026-06-12T09:00:00Z", "2026-06-12")
+		self.assertEqual(self._bin(ITEM)[0], 8)
+		self.assertEqual(self._posting_date(note), "2026-06-12")
+
+	def test_a_void_without_its_own_time_lands_before_the_count(self):
+		"""The control for the two tests above: dated into the sale's day, the goods come back below the
+		count, which then holds. Only an older Backend-Core sends no time; the contract requires it."""
+		self._sold_then_counted()
+		note = self._bring_back(1, "void")
+		self.assertEqual(self._bin(ITEM)[0], 7)
+		self.assertEqual(self._posting_date(note), CUTOVER)
 
 	# ------------------------------------------------------------------ opening stock, then a sale
 

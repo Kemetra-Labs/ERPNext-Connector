@@ -12,10 +12,14 @@ sent was silently discarded. The 012 work-item carries no posting time, only ``s
     in the ERPNext SITE timezone (ERPNext reads ``posting_time`` as naive site-local time). If that
     local date is not ``businessDate`` (the store and site timezones disagree), the time is clamped
     into ``businessDate``'s day. ``posting_date`` is always ``businessDate``.
-  - **reversal**: the same stamp from the reversal work-item's ``businessDate`` (today DP2 sends the
-    ORIGINAL sale's), raised to the original invoice's posting timestamp when that is later.
-    ERPNext ``validate_return_against`` rejects a return EARLIER than its original; equal submits.
-    That covers invoices posted before RT-49, whose ``posting_date`` ERPNext overwrote.
+  - **reversal** (void or return): the same rule, on the reversal's OWN ``reversalOf.recordedAt`` and
+    ``reversalOf.businessDate`` (RT-63), so goods come back on the day they came back, also after a
+    stock count (RTV-142). Only a Backend-Core that sends neither falls back to the sale's
+    ``occurredAt`` on the work item's ``businessDate``
+    (``reversal_builder.reversal_stamp_source``). The stamp is then raised to the original invoice's
+    posting timestamp when that is later: ERPNext ``validate_return_against`` rejects a return
+    EARLIER than its original; equal submits. That covers invoices posted before RT-49, whose
+    ``posting_date`` ERPNext overwrote.
 
 Every adjustment is reported in :attr:`PostingStamp.adjustments` so the glue can log it at ERROR.
 Precondition (10312): the pilot store timezone equals the ERPNext site timezone; the clamp is a

@@ -14,7 +14,9 @@ The frappe-free tests in ``tests/provisioner/test_vat.py`` prove the plan/diff. 
   changes nothing;
 * ERPNext's own tax engine, with the created template, keeps the grand total equal to the sum of the
   VAT-inclusive line amounts (the POS total) and splits it into net + 14% VAT, for odd amounts and
-  several lines. This is the official-capability proof the posting slice relies on.
+  several lines. This is the official-capability proof the posting slice relies on. ERPNext rounds the
+  net line by line, so net + VAT can be a cent off the total; on submit that cent is booked to the
+  Company's Round Off account (RTV-117).
 
 Isolation: everything runs inside the test transaction with ``frappe.flags.rt_provisioner_no_commit``
 and is rolled back in cleanup. Runs only on a bench (``bench run-tests``); otherwise it skips.
@@ -34,6 +36,7 @@ from .test_provisioner_site_ops_db import WIZARD_ARGS
 
 NO_COMMIT = "rt_provisioner_no_commit"
 ITEM = "RT1688-VAT-ITEM"
+CUSTOMER = "RT1688 VAT bench customer"
 
 
 def _connected_site() -> bool:
@@ -174,17 +177,27 @@ class TestProvisionerVat(unittest.TestCase):
 			).insert(ignore_permissions=True)
 		return ITEM
 
+	def _customer(self):
+		name = frappe.db.get_value("Customer", {"customer_name": CUSTOMER})
+		if name:
+			return name
+		doc = frappe.get_doc(
+			{
+				"doctype": "Customer",
+				"customer_name": CUSTOMER,
+				"customer_group": frappe.db.get_value("Customer Group", {"is_group": 0}),
+			}
+		).insert(ignore_permissions=True)
+		return doc.name
+
 	def _computed_invoice(self, lines):
 		"""An unsaved Sales Invoice with the template, totals computed by ERPNext itself."""
 		o = self.ops.observe_vat(self.company)
-		customer = frappe.db.get_value("Customer", {}, "name")
-		if not customer:
-			self.skipTest("the site has no Customer")
 		doc = frappe.get_doc(
 			{
 				"doctype": "Sales Invoice",
 				"company": self.company,
-				"customer": customer,
+				"customer": self._customer(),
 				"currency": frappe.db.get_value("Company", self.company, "default_currency"),
 				"disable_rounded_total": 1,
 				"ignore_pricing_rule": 1,
@@ -268,21 +281,39 @@ class TestProvisionerVat(unittest.TestCase):
 				print(f"RT-1692 bench purchase VAT: net={net} tax={tax} grand={grand}")
 
 	def test_included_vat_keeps_the_grand_total_equal_to_the_pos_total(self):
+		"""The customer pays the POS total and the VAT booked is the VAT included in it. ERPNext rounds
+		the net of each line on its own, so net + VAT can be a cent off; that cent goes to Round Off.
+		The figures are ERPNext's own. No accountant has ruled on this rounding yet (RTV-117): if one
+		asks for another rule, it is a posting change and these figures change with it."""
 		self._ensure(True)
-		cases = [
-			[(1, "114.00")],  # 100.00 net + 14.00 VAT
-			[(3, "10.49")],
-			[(1, "0.01")],
-			[(2, "9.99"), (1, "1234.57"), (7, "0.33")],
+		cases = [  # lines, net, VAT, cent booked to Round Off
+			([(1, "114.00")], "100.00", "14.00", "0.00"),
+			([(3, "10.49")], "27.61", "3.86", "0.00"),
+			([(1, "0.01")], "0.01", "0.00", "0.00"),
+			([(2, "9.99"), (1, "1234.57"), (7, "0.33")], "1102.52", "154.35", "0.01"),
 		]
-		for lines in cases:
+		cent = Decimal("0.01")
+		for lines, net, tax, rounded in cases:
 			with self.subTest(lines=lines):
 				pos_total = sum(Decimal(rate) * qty for qty, rate in lines)
+				self.assertEqual(Decimal(tax), (pos_total * 14 / 114).quantize(cent))
+				self.assertEqual(Decimal(net) + Decimal(tax) - pos_total, Decimal(rounded))
 				doc = self._computed_invoice(lines)
-				grand = Decimal(str(doc.grand_total)).quantize(Decimal("0.01"))
-				self.assertEqual(grand, pos_total)
-				net = Decimal(str(doc.net_total)).quantize(Decimal("0.01"))
-				tax = Decimal(str(doc.total_taxes_and_charges)).quantize(Decimal("0.01"))
-				self.assertEqual(net + tax, pos_total)
-				expected_tax = (pos_total * 14 / 114).quantize(Decimal("0.01"))
-				self.assertLessEqual(abs(tax - expected_tax), Decimal("0.01"))
+				doc.insert(ignore_permissions=True)
+				doc.submit()
+				self.assertEqual(Decimal(str(doc.grand_total)).quantize(cent), pos_total)
+				self.assertEqual(Decimal(str(doc.net_total)).quantize(cent), Decimal(net))
+				self.assertEqual(Decimal(str(doc.total_taxes_and_charges)).quantize(cent), Decimal(tax))
+				gl = frappe.get_all(
+					"GL Entry",
+					filters={"voucher_no": doc.name, "is_cancelled": 0},
+					fields=["account", "debit", "credit"],
+				)
+				booked = {}  # account -> debit less credit
+				for entry in gl:
+					amount = Decimal(str(entry.debit)) - Decimal(str(entry.credit))
+					booked[entry.account] = booked.get(entry.account, Decimal(0)) + amount
+				round_off = frappe.db.get_value("Company", self.company, "round_off_account")
+				self.assertEqual(sum(booked.values()), 0)
+				self.assertEqual(booked.get(self.ops.observe_vat(self.company).account, 0), -Decimal(tax))
+				self.assertEqual(booked.get(round_off, 0), Decimal(rounded))
