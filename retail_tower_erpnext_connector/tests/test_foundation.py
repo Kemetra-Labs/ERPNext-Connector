@@ -46,6 +46,8 @@ ALLOWED_SCHEDULED_JOBS = frozenset(
 		"retail_tower_erpnext_connector.connector.stock_import.poller.run_stock_import_poll",
 		# RTV-42: the supplier balance reader (read-only on ERPNext; reports when Backend-Core asks).
 		"retail_tower_erpnext_connector.connector.supplier_balance.poller.run_supplier_balance_poll",
+		# RTV-147: item setup (creates a product's missing Item, only when Backend-Core asks for it).
+		"retail_tower_erpnext_connector.connector.item_setup.poller.run_item_setup_poll",
 	}
 )
 

@@ -314,5 +314,21 @@
   "print_hide": 1,
   "translatable": 0,
   "description": "The Retail Tower customer this ERPNext Customer mirrors for an opening receivable (RT-1703). Unique; set by the Retail Tower connector. Do not edit."
+ },
+ {
+  "doctype": "Custom Field",
+  "name": "Item-rt_product_ref",
+  "dt": "Item",
+  "fieldname": "rt_product_ref",
+  "label": "RT Product Ref",
+  "fieldtype": "Data",
+  "length": 36,
+  "unique": 1,
+  "insert_after": "item_name",
+  "read_only": 1,
+  "no_copy": 1,
+  "print_hide": 1,
+  "translatable": 0,
+  "description": "The Retail Tower product this Item was created for (RTV-147). Unique; set by the Retail Tower connector. Do not edit, except as docs/decisions/item-creation.md says."
  }
 ]

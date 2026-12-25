@@ -1,6 +1,6 @@
 # Decision: the Connector may create ERPNext Items for Retail Tower products
 
-**Jira**: RTV-147 | **Status**: 🟢 OWNER-ACCEPTED (2026-12-25, "creating only") | ⏳ NOT IMPLEMENTED
+**Jira**: RTV-147 | **Status**: 🟢 OWNER-ACCEPTED (2026-12-25, "creating only") | IMPLEMENTED in `connector/item_setup/`, switched off for every tenant
 **Contract**: `erpnext-connector/item-setup-feed.yaml` (Backend-Core)
 **Changes**: spec 004 FR-005 and SC-004, spec 006 FR-003 and SC-003, README non-goals
 
@@ -29,7 +29,8 @@ Backend-Core asks for it through the feed.
 2. **Search, then create.** By product reference, then by barcode or SKU, then by name; again just before each insert.
    Anything found stops the insert.
 3. **Names.** Compared in the form cut to 140 characters. Items that carry another product's reference are left out,
-   because two products may have the same name. The whole name is kept, escaped, in the description.
+   because two products may have the same name. The whole name is kept, escaped, in the description. ERPNext's database
+   compares without case and accents, so it may show one possible match too many, never one too few.
 4. **Code.** The code Backend-Core sends, `RT-<product>`, also when the site names Items by a series.
 5. **Unit.** From the signed list (`mapping-uom.md`), never guessed. Names for the same unit that lead to different
    ERPNext units hold the product. A product with no recorded unit is not sent until a person chooses one.
@@ -38,14 +39,21 @@ Backend-Core asks for it through the feed.
 8. **Group.** The Stock Settings default when it is a leaf, else the first leaf. ERPNext copies the group's own defaults
    (warehouse, accounts, supplier) to the Item, as it does for an Item made by hand; this is accepted.
 9. **Batches.** Flags follow the product. If the site has batches switched off, the product is held.
-10. **Each insert stands alone**, under its own savepoint. A uniqueness error is a race only when the product reference is
-    found afterwards; otherwise it is a barcode or code problem, and the product is held.
+10. **Each insert stands alone**: it has its own savepoint and is committed before the next product. A uniqueness error
+    or a deadlock is a race only when the product reference is found afterwards; otherwise the product is held, or
+    asked about again.
 
 ## When something goes wrong
 
 - **Wrong unit, no stock entry yet:** a person corrects the unit on the Item in ERPNext.
-- **Wrong unit, stock entries exist:** ERPNext refuses the change. A person settles the stock, disables the Item and
-  clears its `rt_product_ref`, then retires the link in Retail Tower and asks for a new Item. Its code ends in `-2`.
-- **ERPNext restored from a backup:** Items created after the backup are missing. Backend-Core looks for the linked
-  products again and creates the missing ones with the same code, before the sales are sent again.
+- **Wrong unit, stock entries exist:** ERPNext refuses the change. A person settles the stock and disables the Item.
+  Then they remove its barcodes and change its item name, and an administrator clears its `rt_product_ref` (read-only on
+  the form); otherwise the old Item is found again. Then the link is retired in Retail Tower and a new Item is asked for.
+  Its code ends in `-2`.
+- **ERPNext restored from a backup:** Items created after the backup are missing, and their sales are refused until
+  they are back with the same code. Asking again for products that are already linked is **not built yet**; it must be
+  settled before creating is switched on for a tenant. Until then an administrator creates those Items by hand with the
+  same code, unit, tracking and `rt_product_ref`.
+- **The approval is withdrawn while a request is being worked on:** that request may still finish. No product is
+  started after the 10 minutes it lives, and no new request is offered.
 - **Renaming or merging a created Item in ERPNext breaks its link.** People change the name, not the code.

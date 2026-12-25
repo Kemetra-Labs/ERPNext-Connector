@@ -100,7 +100,7 @@ class TestCustomFields:
 			cp.COUNT_CUSTOM_FIELDS
 		) | frozenset(cp.TRANSFER_CUSTOM_FIELDS) | frozenset(cp.PURCHASE_CUSTOM_FIELDS) | frozenset(
 			cp.OPENING_CUSTOM_FIELDS
-		)
+		) | {"Item-rt_product_ref"}  # item setup's own (RTV-147), not a posting field
 		assert not frozenset(cp.OPENING_CUSTOM_FIELDS) & frozenset(cp.REQUIRED_CUSTOM_FIELDS)
 		assert not frozenset(cp.COUNT_CUSTOM_FIELDS) & frozenset(cp.REQUIRED_CUSTOM_FIELDS)
 		assert not frozenset(cp.TRANSFER_CUSTOM_FIELDS) & frozenset(cp.REQUIRED_CUSTOM_FIELDS)

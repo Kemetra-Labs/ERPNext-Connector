@@ -87,6 +87,7 @@ def test_install_and_every_migrate_ensure_the_opening_indexes(frappe_standin, mo
 		"ensure_stock_entry_index",
 		"ensure_purchase_indexes",
 		"ensure_opening_indexes",
+		"ensure_item_product_ref",
 		"ensure_give_back_item",
 	):
 		monkeypatch.setattr(schema, name, lambda n=name: calls.append(n))

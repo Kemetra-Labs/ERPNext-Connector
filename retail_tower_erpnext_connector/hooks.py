@@ -65,6 +65,8 @@ fixtures = [
 					"Journal Entry-rt_source_system",
 					"Journal Entry-rt_external_id",
 					"Customer-rt_customer_ref",
+					# RTV-147: the Retail Tower product an Item was created for (unique key).
+					"Item-rt_product_ref",
 				],
 			]
 		],
@@ -100,6 +102,9 @@ scheduler_events = {
 			# Every minute because a person may be waiting for it; its own job, so a slow read never holds
 			# back posting. Reads only; an idle tick is one GET.
 			"retail_tower_erpnext_connector.connector.supplier_balance.poller.run_supplier_balance_poll",
+			# RTV-147 — looks for the Item of a product and creates the missing one, only when Backend-Core
+			# asks (off for every tenant until it is approved). Its own job; an idle tick is one GET.
+			"retail_tower_erpnext_connector.connector.item_setup.poller.run_item_setup_poll",
 		],
 		"*/5 * * * *": [
 			# The 019 bin-view poller — pulls wanted Bin-view reads from Data-Pulse-2,

@@ -62,6 +62,10 @@ upgrade fails, restore from the production backup taken in step 7. Because the f
 introduces no business mutation and no migrations (`patches.txt` empty), foundation rollback
 is limited to removing the app; later specs with migrations extend this rollback policy.
 
+After any restore on a site where item setup created Items (RTV-147), check first that every linked product still has its
+Item: one created after the backup is gone. See "When something goes wrong" in
+[item creation](../decisions/item-creation.md).
+
 ## Regression checklist (foundation scope)
 
 - [ ] App installs on the upgraded staging site without error.

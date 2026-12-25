@@ -32,6 +32,21 @@ STOCK_RECONCILIATION_COLUMNS = ("rt_source_system", "rt_external_id")
 STOCK_ENTRY_INDEX = "unique_rt_se_provenance"  # RT-1514, the transfer legs' own index
 STOCK_ENTRY_COLUMNS = ("rt_source_system", "rt_external_id")
 
+ITEM_PRODUCT_REF = "rt_product_ref"  # RTV-147, the field and its index
+# Kept IN SYNC with fixtures/custom_field.json.
+_ITEM_PRODUCT_REF_FIELD = {
+	"fieldname": ITEM_PRODUCT_REF,
+	"label": "RT Product Ref",
+	"fieldtype": "Data",
+	"length": 36,
+	"unique": 1,
+	"insert_after": "item_name",
+	"read_only": 1,
+	"no_copy": 1,
+	"print_hide": 1,
+	"translatable": 0,
+}
+
 
 class G5IndexError(RuntimeError):
 	"""A Gate G5 unique index could not be created (fail-closed; posting stays paused)."""
@@ -187,6 +202,30 @@ def _create_opening_index(doctype: str, index: str, columns: tuple[str, ...]) ->
 	frappe.db.add_unique(doctype, list(columns), constraint_name=index)
 
 
+def ensure_item_product_ref() -> None:
+	"""Idempotently ensure the unique product reference on Item (RTV-147): one Item for one Retail Tower product.
+
+	It needs no patch: ``after_install`` and every ``after_migrate`` come here. The field is a Frappe ``unique`` field, so
+	the index is Frappe's own and schema sync keeps it. Posting does not need it, so a failure is an error in the log and
+	never stops an install or a migrate; until it is solved item setup reports ``not_ready``.
+	"""
+	try:
+		_ensure("Item", ITEM_PRODUCT_REF, (ITEM_PRODUCT_REF,), _create_item_product_ref)
+	except Exception as exc:
+		frappe.db.rollback()
+		frappe.logger("retail_tower_item_setup").error(
+			{"event": "item_setup.product_ref.not_ensured", "detail": f"{type(exc).__name__}: {exc}"}
+		)
+
+
+def _create_item_product_ref() -> None:
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields({"Item": [_ITEM_PRODUCT_REF_FIELD]}, ignore_validate=True)
+	frappe.db.commit()
+	frappe.db.add_unique("Item", [ITEM_PRODUCT_REF], constraint_name=ITEM_PRODUCT_REF)
+
+
 def ensure_g5_indexes() -> None:
 	"""Ensure both Gate G5 indexes (install + every migrate)."""
 	ensure_posting_log_index()
@@ -199,6 +238,7 @@ def after_install() -> None:
 	ensure_stock_entry_index()
 	ensure_purchase_indexes()
 	ensure_opening_indexes()
+	ensure_item_product_ref()
 	ensure_give_back_item()
 
 
@@ -208,6 +248,7 @@ def after_migrate() -> None:
 	ensure_stock_entry_index()
 	ensure_purchase_indexes()
 	ensure_opening_indexes()
+	ensure_item_product_ref()
 	ensure_give_back_item()
 
 

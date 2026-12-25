@@ -95,6 +95,7 @@ This repository owns the custom Frappe app `retail_tower_erpnext_connector`. It 
 - authentication **to** Backend-Core as a machine principal (the connector is the client; Backend-Core makes no outbound calls);
 - the sales posting adapter (Sales Invoice, void credit note, partial return): it pulls posting work items from Backend-Core's posting feed (capture-UP), applies the ERPNext Item reference that Backend-Core has already resolved for each line, posts the document to ERPNext and acknowledges the outcome, with idempotency and failure classification;
 - the stock-view (Bin) read-and-report leg: it answers Backend-Core's stock-view requests by reading ERPNext Bin on-hand and reporting it back;
+- item setup: when Backend-Core asks, it reports which Item a product may be, and creates the missing one when creating is approved for the tenant ([decision](docs/decisions/item-creation.md));
 - ERPNext-specific mapping and extension points.
 
 ### Non-goals
@@ -103,7 +104,7 @@ This repository owns the custom Frappe app `retail_tower_erpnext_connector`. It 
 - Do not implement the POS cashier UI or the Admin-Console here.
 - Do not let POS or Admin-Console call Frappe directly.
 - Do not bypass Backend-Core contracts.
-- Do not resolve, search for, create or substitute ERPNext Items while posting: Backend-Core is the Retail Tower catalog authority and supplies the Item reference. The one exception is the item setup module, which may create the missing Item of a product when Backend-Core asks for it, and never changes an existing one ([decision](docs/decisions/item-creation.md), RTV-147; not implemented yet).
+- Do not resolve, search for, create or substitute ERPNext Items while posting: Backend-Core is the Retail Tower catalog authority and supplies the Item reference. The one exception is the item setup module, which may create the missing Item of a product when Backend-Core asks for it, and never changes an existing one ([decision](docs/decisions/item-creation.md), RTV-147; switched off for every tenant).
 - Do not perform production ERPNext upgrades without staging gates.
 
 ERPNext POS is a business-behavior reference only (POS Profile, POS Invoice lifecycle, closing
@@ -126,7 +127,7 @@ entries, payment methods, return behavior). It is never the production Retail To
 | 001 Frappe App Foundation | [`specs/001-frappe-app-foundation`](specs/001-frappe-app-foundation) | Implemented: app scaffold, `required_apps = ["erpnext"]`, Connector Settings DocType, version-pin and upgrade policy ([docs](docs/decisions/version-pin-upgrade-policy.md)) |
 | 002 DocType Mapping Reference | [`specs/002-doctype-mapping-reference`](specs/002-doctype-mapping-reference) | Documentation only: [mapping matrix](docs/architecture/doctype-mapping-reference.md) and signed decisions ([customer](docs/decisions/mapping-customer.md), [UOM](docs/decisions/mapping-uom.md)); its header still reads "Draft" |
 | 003 Auth and API Policy | [`specs/003-data-pulse-auth-and-api-policy`](specs/003-data-pulse-auth-and-api-policy) | Implemented: bearer-authenticated pull/ack client, secret scrubbing, signed [token scope](docs/decisions/connector-token-scope.md) decision |
-| 004 Product to ERPNext Item mapping | [`specs/004-product-erpnext-item-mapping`](specs/004-product-erpnext-item-mapping) | Policy realised in the posting path: each line's pre-resolved `erpnextItemRef` is applied as the Item; posting never resolves or creates Items ([item creation](docs/decisions/item-creation.md) is a separate, accepted decision, not implemented yet). No product or price export from ERPNext exists (barred by the contract and the constitution) |
+| 004 Product to ERPNext Item mapping | [`specs/004-product-erpnext-item-mapping`](specs/004-product-erpnext-item-mapping) | Policy realised in the posting path: each line's pre-resolved `erpnextItemRef` is applied as the Item; posting never resolves or creates Items ([item creation](docs/decisions/item-creation.md) is a separate module, switched off for every tenant). No product or price export from ERPNext exists (barred by the contract and the constitution) |
 | 006 Sales Posting Adapter | [`specs/006-sales-posting-adapter`](specs/006-sales-posting-adapter) | Implemented and scheduled; extended by later Jira issues (stock movement, tender settlement, void, partial return). See below |
 | 007 Connector Admin Counterpart | [`specs/007-connector-admin-counterpart`](specs/007-connector-admin-counterpart) | Codeable subset implemented: credential-lifecycle fields in Connector Settings, expiry warning and re-auth classification ([decision](docs/decisions/connector-credential-lifecycle.md), [cutover runbook](docs/runbooks/connector-credential-cutover.md)) |
 | 009 Third-Party (Payer) Posting | [`specs/009-receivables-and-third-party-posting-adapter`](specs/009-receivables-and-third-party-posting-adapter) | Re-scoped by RT-419: a credit sale posts as one Sales Invoice on the payer's Customer (`Sale.responsibilities`); no receivable, claim, remittance or Payment Entry commands |
@@ -170,6 +171,7 @@ sale never creates a second ERPNext document.
 | Selling unit | UOM | Connector Settings `uom_map` (RT Uom Map Row) |
 | Tender method (`cash`, `card_external`, `voucher`) | Mode of Payment | Connector Settings `tender_mode_map` (RT Tender Mode Map Row); optional, an unmapped tender on a tender-bearing sale is rejected (a mapped Mode of Payment needs a company account, or all posting pauses; `voucher` is a tender, not a discount, RT-1330) |
 | Product | Item | Not configured here: Backend-Core supplies `erpnextItemRef` on each line |
+| Product reference | Unique Custom Field `rt_product_ref` on Item, written only by item setup | Fixtures in `hooks.py`; `connector/schema.py` ensures the index on install and every migrate |
 | Sale provenance | Custom Fields `rt_source_system`, `rt_external_id`, `rt_sale_ref` on Sales Invoice and `rt_line_ref` on Sales Invoice Item | Fixtures in `hooks.py` |
 
 An empty store, warehouse or UOM map pauses posting (logged as `posting.poll.skipped`) so sales stay

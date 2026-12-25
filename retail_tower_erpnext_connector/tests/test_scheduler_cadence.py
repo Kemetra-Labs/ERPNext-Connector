@@ -17,6 +17,7 @@ STOCK_IMPORT_POLLER = "retail_tower_erpnext_connector.connector.stock_import.pol
 SUPPLIER_BALANCE_POLLER = (
 	"retail_tower_erpnext_connector.connector.supplier_balance.poller.run_supplier_balance_poll"
 )
+ITEM_SETUP_POLLER = "retail_tower_erpnext_connector.connector.item_setup.poller.run_item_setup_poll"
 HEARTBEAT = "retail_tower_erpnext_connector.connector.health.sender.run_heartbeat"
 
 
@@ -49,3 +50,8 @@ def test_heartbeat_runs_every_minute():
 def test_supplier_balance_poller_runs_every_minute():
 	# RTV-42: a person who opens a supplier may be waiting for the reading.
 	assert _cron_expressions_for(SUPPLIER_BALANCE_POLLER) == ["* * * * *"]
+
+
+def test_item_setup_poller_runs_every_minute():
+	# RTV-147: a request holds up to 100 products, so a large catalogue needs many ticks.
+	assert _cron_expressions_for(ITEM_SETUP_POLLER) == ["* * * * *"]
