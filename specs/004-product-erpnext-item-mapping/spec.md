@@ -269,7 +269,8 @@ differing only in `reason.category` (`validation` for UOM vs. `unmapped_item` fo
   import worker (OQ-8); the connector MUST NOT create ERPNext Items, search ERPNext for matches,
   or otherwise act as a catalog import path. *(2026-06-05: rider §R2 strengthens this — with
   resolution moved fully DP2-side, the connector is item-resolution-free end to end: no lookup, no
-  reach-back into DP2, no second copy of mapping truth.)*
+  reach-back into DP2, no second copy of mapping truth.)* *(2026-12-25: amended by [item creation](../../docs/decisions/item-creation.md), RTV-147. This still holds
+  for posting; a separate item setup module may search for and create Items when Backend-Core asks.)*
 - **FR-006** *(item-identity branch)* `[RETIRED 2026-06-05 — superseded by DP2 rider 011-DR-POSTING-R1 §R2; ratified Q-CON-004. Preserved for history.]`:
   ~~When a sale line cannot be resolved to a confirmed Item (no active mapping,
   suggested-only, retired, ad-hoc with no reference, or confirmed-but-Item-absent), the connector
@@ -338,7 +339,8 @@ differing only in `reason.category` (`validation` for UOM vs. `unmapped_item` fo
 - **SC-003**: ~~Every unresolved case is reported … `unmapped_item` for product cases, `validation` for an unmapped UOM~~ **[Re-scoped §R2:** the connector no longer emits `unmapped_item` (item-unresolved is a DP2-side pre-offer DLQ case); it still emits `validation` (`permanently_rejected`) for an **unmapped UOM** — drawn from DP2's existing closed set, **no new wire reason code invented**.*]*
 - **SC-004**: A reviewer confirms the connector neither calls DP2's tenant-admin review surface
   (`cookieAuth`) nor creates/searches ERPNext Items — i.e. no catalog-import or item-search path
-  appears anywhere in the spec (Principle I/II, `AUTO_MATCH_NO_SOURCE`, OQ-8).
+  appears anywhere in the spec (Principle I/II, `AUTO_MATCH_NO_SOURCE`, OQ-8). *(2026-12-25: amended by [item creation](../../docs/decisions/item-creation.md), RTV-147. Applies
+  to the posting path.)*
 - **SC-005**: The ad-hoc line policy is explicit and **signed** (2026-06-04: fail-closed —
   `permanently_rejected` / `unmapped_item`, no catch-all Item) before spec 006 (sales posting)
   implements line resolution. ✅ Signed (see Clarifications / FR-012).

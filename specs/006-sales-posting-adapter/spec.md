@@ -264,7 +264,8 @@ Payment Entry to the R1-gated sub-scope. An unmapped unit produces a fail-closed
   (rider R2/R3/R4; `Q-CON-004` retires connector 004 FR-001/FR-003 and the item-identity branch of
   its FR-006/US3). Connector 004 **FR-005** (no item-search / no Item-creation / no auto-match
   source) is **retained and reinforced** by this rescope, not retired — its prohibitions are carried
-  forward here.
+  forward here. *(2026-12-25: amended by [item creation](../../docs/decisions/item-creation.md), RTV-147. Posting stays under this rule;
+  only the separate item setup module may create Items.)*
 - **FR-004**: The first accepted posting model is the **signed target** "submitted Sales Invoice +
   associated Payment Entry" (rider R1). The **first implementation slice** posts the **interim
   "submitted Sales Invoice / outstanding-AR only"** mode (rider R1): Payment Entry is deferred and
@@ -345,7 +346,7 @@ Payment Entry to the R1-gated sub-scope. An unmapped unit produces a fail-closed
 - **SC-003**: The spec documents the **apply-only** item-identity posture (the connector applies
   the pre-resolved `erpnextItemRef` and performs NO resolution/lookup/cache) — and a reviewer
   confirms no connector-side item-resolution, item-search, item-creation, or DP2-reachback path
-  appears anywhere (rider R2/R3/R4; `Q-CON-004`).
+  appears anywhere in the posting path (rider R2/R3/R4; `Q-CON-004`; RTV-147).
 - **SC-004**: Replay is provably duplicate-free at the policy level: the spec states the
   `sourceSystem`+`externalId` replay key, the same-document-on-re-offer rule, and the
   ack-replay / `409 idempotency_key_conflict` rule — with no new idempotency primitive (Gate G5).
