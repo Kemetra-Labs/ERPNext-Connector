@@ -18,6 +18,7 @@ Reads (QUANTITY and facts only, no valuation field):
 * for a cancelled row of a batch or serial Item that names no bundle (RTV-36): the cancelled bundles of
   its voucher row, warehouse and Item (``is_cancelled``; ERPNext keeps them, with their entries, after it
   clears the ledger rows' link), and all such ledger rows of that voucher row;
+* ``Batch.expiry_date`` of the page's batches, when the request takes it (RTV-131);
 * ``Stock Reconciliation Item`` ``qty`` and ``current_qty`` (quantity fields only) for the untracked
   reconciliation rows whose ledger ``actual_qty`` ERPNext v16 stores as 0 (RT-1398);
 * the voucher's ``purpose``, ``is_return``, ``return_against``, Retail provenance
@@ -213,6 +214,16 @@ class FrappeLedgerSource:
 					qty=None if qty is None else float(qty),
 					current_qty=float(row.get("current_qty") or 0),
 				)
+		return out
+
+	def batch_expiries(self, batches: list[str]) -> dict[str, str | None]:
+		out: dict[str, str | None] = {}
+		for chunk in _chunks(batches):
+			for row in frappe.get_all(
+				"Batch", filters={"name": ["in", chunk]}, fields=["name", "expiry_date"]
+			):
+				value = row.get("expiry_date")
+				out[row["name"]] = None if value in (None, "") else str(value)[:10]
 		return out
 
 	def voucher_facts(self, vouchers: list[tuple[str, str]]) -> dict[tuple[str, str], VoucherFacts]:

@@ -212,6 +212,9 @@ class _Source:
 	def reconciliation_items(self, details):
 		return {}
 
+	def batch_expiries(self, batches):
+		return {}
+
 
 class _FailFor(_Source):
 	"""Reads fail for one warehouse only."""

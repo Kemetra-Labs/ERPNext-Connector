@@ -1,7 +1,8 @@
 # Copyright (c) 2026, Retail Tower OS and contributors
 # For license information, please see license.txt
 
-"""Frozen read-models for Backend-Core's ``stock-import.yaml`` 1.2.0-draft (RT-1286, RT-1396, RTV-108).
+"""Frozen read-models for Backend-Core's ``stock-import.yaml`` 1.3.0-draft (RT-1286, RT-1396, RTV-108,
+RTV-131).
 
 The contract is Backend-Core-owned and read-only (Principle I/IV): these DTOs CITE it, never
 re-derive it. Wire shapes consumed and produced here:
@@ -83,6 +84,8 @@ class StockImportRequest:
 	item_cursor: str
 	# 1.2 (RTV-108): the report may carry ``unitMap``. Absent = a Backend-Core that would refuse it.
 	accepts_unit_map: bool = False
+	# 1.3 (RTV-131): a row may carry ``batchExpiryDate``. Absent = a Backend-Core that would refuse it.
+	accepts_batch_expiry: bool = False
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> StockImportRequest:
@@ -105,6 +108,7 @@ class StockImportRequest:
 			max_rows=max_rows,
 			item_cursor=str(wire["itemCursor"]),
 			accepts_unit_map=wire.get("acceptsUnitMap") is True,
+			accepts_batch_expiry=wire.get("acceptsBatchExpiry") is True,
 		)
 
 	def to_wire(self) -> dict[str, object]:
@@ -123,6 +127,8 @@ class StockImportRequest:
 		}
 		if self.accepts_unit_map:
 			wire["acceptsUnitMap"] = True
+		if self.accepts_batch_expiry:
+			wire["acceptsBatchExpiry"] = True
 		return wire
 
 
@@ -148,6 +154,9 @@ class StockImportRow:
 	erpnext_batch_ref: str | None
 	has_retail_provenance: bool
 	correction_ref: str | None
+	# 1.3 (RTV-131): ``expiry_known`` False sends no key; True sends the date, or null for none.
+	expiry_known: bool = False
+	batch_expiry_date: str | None = None
 
 	@property
 	def key(self) -> LedgerKey:
@@ -155,7 +164,7 @@ class StockImportRow:
 		return LedgerKey(self.creation, self.ledger_entry_ref, self.entry_index)
 
 	def to_wire(self) -> dict[str, object]:
-		return {
+		wire: dict[str, object] = {
 			"ledgerEntryRef": self.ledger_entry_ref,
 			"entryIndex": self.entry_index,
 			"voucherType": self.voucher_type,
@@ -179,6 +188,9 @@ class StockImportRow:
 			"hasRetailProvenance": self.has_retail_provenance,
 			"correctionRef": self.correction_ref,
 		}
+		if self.expiry_known:
+			wire["batchExpiryDate"] = self.batch_expiry_date
+		return wire
 
 
 @dataclass(frozen=True)

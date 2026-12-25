@@ -48,7 +48,7 @@ order are always on stored values.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 from typing import Protocol
@@ -188,6 +188,10 @@ class LedgerSource(Protocol):
 
 	def reconciliation_items(self, details: list[str]) -> dict[str, RawReconciliationItem]:
 		"""The Stock Reconciliation Items by name (cancelled vouchers' rows included)."""
+		...
+
+	def batch_expiries(self, batches: list[str]) -> dict[str, str | None]:
+		"""``Batch.expiry_date`` as ``YYYY-MM-DD`` (None: it has none) of each Batch that exists."""
 		...
 
 
@@ -443,6 +447,21 @@ def _iter_rows(
 		start = LedgerStart(last.creation, last.name, inclusive=False)
 
 
+def _with_batch_expiry(source: LedgerSource, rows: tuple[StockImportRow, ...]) -> tuple[StockImportRow, ...]:
+	"""Each row of a Batch with the Batch's date (RTV-131). A Batch that cannot be read says nothing:
+	Backend-Core then waits for the tracking read rather than take "no date" for an answer."""
+	batches = sorted({r.erpnext_batch_ref for r in rows if r.erpnext_batch_ref is not None})
+	if not batches:
+		return rows
+	found = source.batch_expiries(batches)
+	return tuple(
+		replace(row, expiry_known=True, batch_expiry_date=found[row.erpnext_batch_ref])
+		if row.erpnext_batch_ref in found
+		else row
+		for row in rows
+	)
+
+
 def read_report(source: LedgerSource, request: StockImportRequest, *, read_at: str) -> StockImportReport:
 	"""Read one request's page of facts, or refuse it when ERPNext has no such warehouse."""
 	if not source.warehouse_exists(request.erpnext_warehouse_ref):
@@ -461,6 +480,8 @@ def read_report(source: LedgerSource, request: StockImportRequest, *, read_at: s
 		if len(rows) > request.max_rows:
 			break
 	page = tuple(rows[: request.max_rows])
+	if request.accepts_batch_expiry:
+		page = _with_batch_expiry(source, page)
 	read_through: LedgerKey | None = page[-1].key if page else None
 	return StockImportReport(
 		rows=page,

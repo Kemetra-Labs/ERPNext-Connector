@@ -12,6 +12,7 @@ overlap re-read (same request → identical report), the refusal, and the time r
 """
 
 import re
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -59,6 +60,7 @@ class FakeSource:
 		zone=_ZONE,
 		items=None,
 		groups=(),
+		expiries=None,
 	):
 		self.entries = list(entries)
 		self.bundles = bundles or {}
@@ -70,6 +72,8 @@ class FakeSource:
 		self.reads = []
 		self.item_reads = []
 		self.groups = list(groups)
+		self.expiries = expiries or {}
+		self.expiry_reads = []
 		self.delinked_reads = []
 		self.unmatched = []
 
@@ -115,6 +119,10 @@ class FakeSource:
 
 	def note_unmatched(self, entries):
 		self.unmatched.extend(e.name for e in entries)
+
+	def batch_expiries(self, batches):
+		self.expiry_reads.append(batches)
+		return {name: self.expiries[name] for name in batches if name in self.expiries}
 
 	def reconciliation_items(self, details):
 		self.item_reads.append(list(details))
@@ -291,6 +299,37 @@ def test_bundle_with_several_batches_gives_one_row_per_entry_with_the_ledger_sig
 def test_legacy_batch_no_without_bundle_is_used():
 	[row] = wire_rows(report(FakeSource([sle("SLE-1", at(1), batch_no="OLD-B")])))
 	assert row["erpnextBatchRef"] == {"doctype": "Batch", "name": "OLD-B"}
+
+
+def _batch_source(**kw):
+	return FakeSource(
+		[
+			sle("SLE-1", at(1), batch_no="DATED"),
+			sle("SLE-2", at(2), batch_no="UNDATED"),
+			sle("SLE-3", at(3), batch_no="GONE"),
+			sle("SLE-4", at(4)),
+		],
+		expiries={"DATED": "2026-01-31", "UNDATED": None},
+		**kw,
+	)
+
+
+def test_each_batch_row_carries_the_batch_date_when_the_request_takes_it():
+	# RTV-131: the date, null for none, and no key when the Batch cannot be read or there is no Batch.
+	rows = wire_rows(report(_batch_source(), replace(request(), accepts_batch_expiry=True)))
+	assert [row.get("batchExpiryDate", "absent") for row in rows] == ["2026-01-31", None, "absent", "absent"]
+
+
+def test_no_batch_date_for_a_backend_that_does_not_take_it():
+	src = _batch_source()
+	assert all("batchExpiryDate" not in row for row in wire_rows(report(src)))
+	assert src.expiry_reads == []
+
+
+def test_accepts_batch_expiry_round_trips_the_pulled_request():
+	wire = replace(request(), accepts_batch_expiry=True).to_wire()
+	assert StockImportRequest.from_wire(wire).accepts_batch_expiry is True
+	assert StockImportRequest.from_wire(request().to_wire()).accepts_batch_expiry is False
 
 
 def test_serial_only_bundle_gives_one_row_with_no_batch():

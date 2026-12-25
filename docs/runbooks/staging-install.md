@@ -103,6 +103,12 @@ sets the site up **in ERPNext Desk**. Retail Tower does not load stock or change
      profile is rejected (`validation`). Serial Items stay unsupported.
    - Every sellable lot exists as an ERPNext **Batch** of that Item, with its expiry date, created
      in ERPNext. The connector never creates a Batch.
+   - **Batch dates must reach the till (RTV-131).** Set the site config
+     `rt_connector_bin_view_send_tracking` to `1`, and set
+     `ERPNEXT_STOCK_RECONCILIATION_SWEEP_INTERVAL_MS="3600000"` (hourly) on Backend-Core. Upgrade
+     the Connector together with Backend-Core: an older Connector sends no batch date, and its
+     batch-tracked stock import rows stay unimported. Backend-Core refuses to turn tracked
+     selling on until a stock run of each live store has reported batch tracking.
    - **Batch naming convention:** the operator agrees a convention so that the printed lot code
      maps to the ERPNext Batch name. Backend-Core maps lots to Batches only from ERP evidence and
      never assumes the two are equal. Without the convention, scanned lots do not resolve.
