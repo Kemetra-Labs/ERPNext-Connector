@@ -9,6 +9,7 @@ The SQL of ``frappe_glue`` is proven on a bench (``tests/test_purchase_receipt_d
 from __future__ import annotations
 
 import importlib
+import signal
 import sys
 import types
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ import pytest
 
 from retail_tower_erpnext_connector.connector.supplier_balance import transport
 
-from .test_reader_and_transport import REF, _Source, request
+from .test_reader_and_transport import BOOKS_WIRE, REF, _Source, request
 
 _POLLER = "retail_tower_erpnext_connector.connector.supplier_balance.poller"
 _GLUE = "retail_tower_erpnext_connector.connector.supplier_balance.frappe_glue"
@@ -168,3 +169,118 @@ def test_a_missing_configuration_skips_the_tick(bench):
 	bench._monkeypatch.setattr(bench.poller, "_build_client", unset)
 	bench.poller.run_supplier_balance_poll()
 	assert bench.log.events == [("warning", "supplier_balance.poll.skipped")]
+
+
+WITH_BOOKS = {"includeBooks": True}
+
+
+def test_the_books_are_read_in_the_same_snapshot_and_only_when_asked(bench):
+	bench.source.books = lambda: bench.order.append("books") or _Source().books()
+	totals = bench.source.supplier_totals
+	bench.source.supplier_totals = lambda limit: bench.order.append("balances") or totals(limit)
+	(plain,) = bench.tick(("recorded",))
+	assert "books" not in plain and bench.order == ["open", "balances", "close"]
+	(body,) = bench.tick(("recorded",), wanted=request(**WITH_BOOKS))
+	assert (body["outcome"], body["books"]) == ("completed", BOOKS_WIRE)
+	assert bench.order[3:] == ["open", "balances", "books", "close"]
+
+
+def test_books_that_cannot_be_read_never_cost_the_reading(bench):
+	def broken():
+		raise RuntimeError("no such table")
+
+	bench.source.books = broken
+	(body,) = bench.tick(("recorded",), wanted=request(**WITH_BOOKS))
+	assert body["outcome"] == "completed" and "books" not in body
+	assert len(bench.captured) == 1 and bench.order == ["open", "close"]
+	assert bench.log.events[0] == ("error", "supplier_balance.books.left_out")
+
+
+def test_a_ledger_too_large_for_the_time_limit_leaves_the_books_out_without_an_alert(bench):
+	def slow():
+		raise RuntimeError(1969, "Query execution was interrupted (max_statement_time exceeded)")
+
+	bench.source.books = slow
+	(body,) = bench.tick(("recorded",), wanted=request(**WITH_BOOKS))
+	assert body["outcome"] == "completed" and "books" not in body
+	assert bench.captured == []
+	assert bench.log.events[0] == ("warning", "supplier_balance.books.left_out")
+
+
+@pytest.mark.parametrize(
+	"wanted, code", [({"currencyCode": "USD"}, "read_failed"), ({"maxRows": 1}, "result_too_large")]
+)
+def test_a_failed_reading_still_carries_the_books(bench, wanted, code):
+	(body,) = bench.tick(("recorded",), wanted=request(**WITH_BOOKS, **wanted))
+	assert (body["outcome"], body["failureCode"], body["books"]) == ("failed", code, BOOKS_WIRE)
+
+
+@pytest.mark.parametrize("answer", ["invalid", "too_large"])
+def test_a_backend_core_that_refuses_the_books_gets_the_same_reading_without_them(bench, answer):
+	first, second = bench.tick((answer, "refused"), ("recorded",), wanted=request(**WITH_BOOKS))
+	assert first.pop("books") == BOOKS_WIRE
+	assert second == first
+	first, second, third = bench.tick(("invalid",), ("invalid",), ("recorded",), wanted=request(**WITH_BOOKS))
+	assert (second["outcome"], third["failureCode"]) == ("completed", "read_failed")
+
+
+WITH_LOOK = {"openingSourceSystem": "retail-tower"}
+LOOK_WIRE = [
+	{
+		"externalId": f"opening_stock:{REF}",
+		"doctype": "Stock Reconciliation",
+		"name": "retail-tower",
+		"state": "submitted",
+	}
+]
+
+
+@pytest.mark.parametrize("wanted, outcome", [({}, "completed"), ({"currencyCode": "USD"}, "failed")])
+def test_the_opening_documents_ride_on_every_report_that_asked(bench, wanted, outcome):
+	(body,) = bench.tick(("recorded",), wanted=request(**WITH_LOOK, **wanted))
+	assert (body["outcome"], body["openingDocuments"]) == (outcome, LOOK_WIRE)
+	assert "books" not in body
+	(plain,) = bench.tick(("recorded",))
+	assert "openingDocuments" not in plain
+
+
+def test_opening_documents_that_cannot_be_read_cost_neither_the_books_nor_the_reading(bench):
+	def too_many(_source):
+		raise bench.poller.TooManyOpeningDocuments("more than 5000")
+
+	bench.source.opening_documents = too_many
+	(body,) = bench.tick(("recorded",), wanted=request(**WITH_LOOK, **WITH_BOOKS))
+	assert (body["outcome"], body["books"]) == ("completed", BOOKS_WIRE) and "openingDocuments" not in body
+	assert bench.captured == []
+	assert bench.log.events[0] == ("warning", "supplier_balance.opening_documents.left_out")
+
+
+def test_a_backend_core_that_refuses_the_opening_documents_gets_the_balances_alone(bench):
+	first, second = bench.tick(("invalid", "x"), ("recorded",), wanted=request(**WITH_LOOK, **WITH_BOOKS))
+	assert first.pop("openingDocuments") == LOOK_WIRE and first.pop("books") == BOOKS_WIRE
+	assert second == first
+
+
+@pytest.mark.parametrize("part", ["open_documents", "books"])
+def test_the_job_time_limit_ends_the_tick_without_a_report(bench, part):
+	"""RTV-138: the limit is not a failed read, and nothing is sent after it."""
+
+	class QueueTimeout(Exception):
+		pass
+
+	def on_alarm(_signum, _frame):
+		raise QueueTimeout("the job's time is up")
+
+	def limit_reached(*_args):
+		signal.raise_signal(signal.SIGALRM)
+
+	setattr(bench.source, part, limit_reached)
+	before = signal.signal(signal.SIGALRM, on_alarm)
+	client = _Client([], request(**WITH_BOOKS))
+	bench._monkeypatch.setattr(bench.poller, "_build_client", lambda _rid: client)
+	try:
+		with pytest.raises(QueueTimeout):
+			bench.poller.run_supplier_balance_poll()
+	finally:
+		signal.signal(signal.SIGALRM, before)
+	assert client.sent == [] and bench.order == ["open", "close"]

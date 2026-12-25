@@ -69,7 +69,9 @@ def _first(doctype, filters):
 	return names[0] if names else None
 
 
-class TestOpeningBalancesOnBench(unittest.TestCase):
+class OpeningBenchCase(unittest.TestCase):
+	"""The site fixtures and the two work items; it has no tests of its own (also used by the recovery tests)."""
+
 	def setUp(self):
 		if not _connected_site():
 			self.skipTest("needs a bench site with the app installed (bench run-tests)")
@@ -224,6 +226,8 @@ class TestOpeningBalancesOnBench(unittest.TestCase):
 	def _count(self, doctype, external_id):
 		return frappe.db.count(doctype, {"rt_source_system": SOURCE, "rt_external_id": external_id})
 
+
+class TestOpeningBalancesOnBench(OpeningBenchCase):
 	def test_opening_stock_and_ledger_post_through_erpnext_opening_documents_and_end_at_zero(self):
 		outcome, ack = self._post(self._stock_item())
 		self.assertEqual(outcome, "posted", ack)
