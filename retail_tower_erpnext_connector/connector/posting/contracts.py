@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.24.0-draft, including the RTV-111 drawer cash body, the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.25.0-draft, including the RTV-111 drawer cash body, the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -1494,12 +1494,14 @@ _OPENING_STOCK_KEYS = (
 	"storeId",
 	"warehouseRef",
 	"currencyCode",
+	"requireEmptyBooks",
 	"lines",
 )
 _OPENING_STOCK_LINE_KEYS = ("lineRef", "erpnextItemRef", "quantity", "unit", "valuationRate")
 _OPENING_LEDGER_KEYS = (
 	"batchRef",
 	"currencyCode",
+	"requireEmptyBooks",
 	"stockParts",
 	"receivables",
 	"payables",
@@ -1570,6 +1572,7 @@ class OpeningStockPosting:
 	warehouse: str
 	currency_code: str
 	lines: tuple[OpeningStockLine, ...]
+	require_empty_books: bool = False
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> OpeningStockPosting:
@@ -1590,6 +1593,7 @@ class OpeningStockPosting:
 				OpeningStockLine.from_wire,
 				_OPENING_STOCK_MAX_ROWS,
 			),
+			require_empty_books=_require_empty_books(wire, "OpeningStockPosting"),
 		)
 
 
@@ -1671,6 +1675,15 @@ class OpeningAccountantSignOff:
 		)
 
 
+def _require_empty_books(wire: Mapping[str, object], name: str) -> bool:
+	"""RTV-92: ``true`` or left out. Anything else is refused, so the check is never skipped by a misreading."""
+	if "requireEmptyBooks" not in wire:
+		return False
+	if wire["requireEmptyBooks"] is not True:
+		raise ValueError(f"{name}.requireEmptyBooks must be true or left out")
+	return True
+
+
 def _stock_part_key(raw: object) -> str:
 	if not isinstance(raw, str) or not re.fullmatch(rf"opening_stock:{_OPENING_UUID_RE}", raw):
 		raise ValueError(f"OpeningLedgerPosting.stockParts entries must be opening_stock:<uuid>, got {raw!r}")
@@ -1688,6 +1701,7 @@ class OpeningLedgerPosting:
 	payables: tuple[OpeningInvoiceRow, ...]
 	journal_lines: tuple[OpeningJournalLine, ...]
 	accountant: OpeningAccountantSignOff
+	require_empty_books: bool = False
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> OpeningLedgerPosting:
@@ -1709,6 +1723,7 @@ class OpeningLedgerPosting:
 				wire["journalLines"], f"{where}.journalLines", 500, OpeningJournalLine.from_wire
 			),
 			accountant=OpeningAccountantSignOff.from_wire(wire["accountant"]),  # type: ignore[arg-type]
+			require_empty_books=_require_empty_books(wire, where),
 		)
 
 

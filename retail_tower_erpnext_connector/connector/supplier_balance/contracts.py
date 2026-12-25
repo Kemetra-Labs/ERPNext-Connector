@@ -1,7 +1,8 @@
 # Copyright (c) 2026, Retail Tower OS and contributors
 # For license information, please see license.txt
 
-"""Wire shapes of Backend-Core's supplier balance feed (``supplier-balance-feed.yaml`` 1.2.0-draft, RTV-42, RTV-88, RTV-90).
+"""Wire shapes of Backend-Core's supplier balance feed (``supplier-balance-feed.yaml`` 1.3.0-draft, RTV-42, RTV-88,
+RTV-90, RTV-92).
 
 Class names are the contract's schema names. The feed item is parsed tolerantly (an additive field never stops
 a reading); what the Connector sends is built here, exactly as the strict report schema wants it. NO frappe.
@@ -46,6 +47,7 @@ class SupplierBalanceRequest:
 	currency_code: str
 	max_rows: int
 	include_books: bool = False
+	include_books_checks: bool = False  # only with ``include_books`` (RTV-92)
 	opening_source_system: str | None = None  # whose opening documents are wanted (RTV-90)
 
 	@classmethod
@@ -68,6 +70,7 @@ class SupplierBalanceRequest:
 			currency_code=_text(wire, "currencyCode"),
 			max_rows=max_rows,
 			include_books=wire.get("includeBooks") is True,
+			include_books_checks=wire.get("includeBooksChecks") is True,
 			opening_source_system=opening_source
 			if isinstance(opening_source, str) and opening_source
 			else None,
@@ -86,6 +89,8 @@ class Books:
 
 	has_history: bool
 	fiscal_years: tuple[tuple[date, date], ...]  # first and last day, newest first
+	# RTV-92, only when asked: an older Backend-Core refuses a field it does not know.
+	immutable_ledger: bool | None = None
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.has_history, bool):
@@ -94,13 +99,17 @@ class Books:
 			raise ValueError("Books.fiscal_years must hold dates")
 
 	def to_wire(self) -> dict:
-		return {
+		wire: dict = {
 			"history": "present" if self.has_history else "none",
 			"fiscalYears": [
 				{"startDate": start.isoformat(), "endDate": end.isoformat()}
 				for start, end in self.fiscal_years[:_CONTRACT_MAX_FISCAL_YEARS]
 			],
 		}
+		if self.immutable_ledger is not None:
+			# `emptyBooksCheck`: this Connector takes `requireEmptyBooks` in an opening body (posting/opening_flow.py).
+			wire.update(immutableLedger=self.immutable_ledger, emptyBooksCheck=True)
+		return wire
 
 
 @dataclass(frozen=True)

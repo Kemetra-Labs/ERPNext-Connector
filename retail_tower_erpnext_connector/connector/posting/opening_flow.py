@@ -23,6 +23,11 @@ ERPNext's documents do (plan Confluence page 105742337).
   - one bad line, Item, unit or warehouse refuses the WHOLE part before anything is written;
   - after the write each row's ``qty_after_transaction`` and valuation rate must equal the intent.
 
+Both legs, when the part says ``requireEmptyBooks`` (RTV-92, a business with a books start date): before a run writes
+anything (for the ledger, before its missing parties), the Company must have no live entry of a document that is not an opening of Retail
+Tower, else ``books_not_empty`` names one and nothing is written. A check that fails or takes too long is "try later".
+A part whose documents all exist is not checked, so a lost answer never blocks an opening that is in.
+
 ``opening_ledger`` (the rest of the batch, after every stock part):
 
   - each receivable an opening Sales Invoice and each payable an opening Purchase Invoice, built as ERPNext's Opening
@@ -152,6 +157,11 @@ class OpeningErpPort(Protocol):
 	def item_facts(self, item_codes: list[str]) -> dict[str, PurchaseItemFacts]: ...
 
 	def warehouse_problem(self, warehouse: str, company: str) -> str | None: ...
+
+	def foreign_entry(self, company: str, source_system: str) -> str | None:
+		"""A document with a live entry in the Company that carries no opening reference of ``source_system``, as
+		"type number"; ``None`` when there is none. Any failure to answer is :class:`OpeningTransient`."""
+		...
 
 	def stock_history(self, item_codes: list[str], warehouse: str) -> set[str]: ...
 
@@ -553,6 +563,14 @@ def amounts_problem(body: OpeningLedgerPosting, precision: int) -> str | None:
 # ---------------------------------------------------------------------------------------------
 
 
+def _check_books_are_empty(port: OpeningErpPort, company: str, source_system: str) -> None:
+	entry = port.foreign_entry(company, source_system)
+	if entry is not None:
+		raise _refuse(
+			"books_not_empty", f"{entry} is in the books already; cancel it, then offer the opening again"
+		)
+
+
 def _check_stock_part(body: OpeningStockPosting, port: OpeningErpPort, company: str, uom_map: UomMap) -> str:
 	"""Refuse (fail closed) a part the site cannot post as sent. Returns the Temporary Opening account."""
 	if len(body.lines) > MAX_ROWS:
@@ -639,6 +657,8 @@ def post_opening_stock(
 	if decision.action != "proceed":
 		return _existing_stock(work_item, acker, store, port, decision, body)
 	company = port.company()
+	if body.require_empty_books:
+		_check_books_are_empty(port, company, work_item.source_system)
 	temporary_opening = _check_stock_part(body, port, company, uom_map)
 	payload = build_opening_stock(
 		body,
@@ -783,7 +803,7 @@ def post_opening_ledger(
 		if doc.decision.action in ("reconcile", "in_flight"):
 			return _halt(acker, doc)
 	to_create = [d for d in planned if d.decision.action == "proceed"]
-	_check_before_the_first_document(port, site, to_create)
+	_check_before_the_first_document(work_item, body, port, site, to_create)
 	for doc in to_create:
 		try:
 			halted = _create(work_item, doc, port, body, site, acker)
@@ -797,11 +817,18 @@ def post_opening_ledger(
 
 
 def _check_before_the_first_document(
-	port: OpeningErpPort, site: _LedgerSite, to_create: list[PlannedDocument]
+	work_item: PostingWorkItem,
+	body: OpeningLedgerPosting,
+	port: OpeningErpPort,
+	site: _LedgerSite,
+	to_create: list[PlannedDocument],
 ) -> None:
 	"""A batch that stops halfway needs work by hand, so what ERPNext is known to refuse is refused here: too many
 	journal rows, a total that is not zero, a closed day, a repeated bill number, a party it would not post to. The
 	journal's accounts were checked before. A site's own rules and custom fields can still stop a later document."""
+	if to_create and body.require_empty_books:
+		# Before the zero check: a foreign document on Temporary Opening is named, not reported as a wrong total.
+		_check_books_are_empty(port, site.company, work_item.source_system)
 	for doc in to_create:
 		if doc.doctype == JOURNAL_ENTRY and len(doc.signature) > MAX_ROWS:
 			raise _too_many_rows("the opening journal", len(doc.signature))

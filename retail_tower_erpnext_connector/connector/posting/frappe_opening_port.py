@@ -24,11 +24,14 @@ Proven by the bench test ``test_opening_db`` in CI.
 
 from __future__ import annotations
 
+import time
 from decimal import Decimal
 
 import frappe
 
+from ..limited_sql import limited_sql
 from ..schema import index_present
+from ..text import scrub
 from .frappe_count_port import _reads, classify_submit_failure
 from .frappe_exceptions import _dup_provenance_exceptions, _transient_exceptions
 from .frappe_refusals import failure_comment
@@ -51,8 +54,28 @@ from .opening_writer import writer_ready as _writer_ready
 from .purchase_flow import PurchaseItemFacts
 from .warehouse_policy import FrozenWarehouseRejected, assert_postable_warehouse
 
+_LOGGER = "retail_tower_posting"
 _SAVEPOINT = "rt_opening_submit"
 _PARTIES_SAVEPOINT = "rt_opening_parties"
+# For the whole empty-books check. 200,000 stock rows of our own opening took 0.4 s on the practice site.
+_BOOKS_CHECK_LIMIT_S = 10
+_OUR_OPENING = " or ".join(
+	f"""(e.voucher_type = '{doctype}' and exists (
+		select 1 from `tab{doctype}` d where d.name = e.voucher_no and d.rt_source_system = %(source)s
+			and (d.rt_external_id like 'opening\\_stock:%%' or d.rt_external_id like 'opening\\_ledger:%%')))"""
+	for doctype in (STOCK_RECONCILIATION, SALES_INVOICE, PURCHASE_INVOICE, JOURNAL_ENTRY)
+)
+# By reference, not by status: with the immutable ledger a cancelled opening document keeps live entries.
+_FOREIGN_ENTRIES = (
+	*(
+		f"""select e.voucher_type, e.voucher_no from `tab{ledger}` e
+		where e.company = %(company)s and e.is_cancelled = 0 and not ({_OUR_OPENING}) limit 1"""
+		for ledger in ("GL Entry", "Stock Ledger Entry")
+	),
+	# It writes its entries only when it is consolidated.
+	"""select 'POS Invoice', name from `tabPOS Invoice`
+	where company = %(company)s and docstatus = 1 and ifnull(consolidated_invoice, '') = '' limit 1""",
+)
 _DEFAULT_SUPPLIER_GROUP = "All Supplier Groups"
 _PARTY = {
 	SALES_INVOICE: ("customer", "Customer", "rt_customer_ref"),
@@ -146,6 +169,22 @@ class FrappeOpeningPort:
 			return f"warehouse {warehouse!r} is disabled"
 		return None
 
+	def foreign_entry(self, company: str, source_system: str) -> str | None:
+		"""In a new snapshot: a transaction that is minutes old would not see what a person has posted since."""
+		deadline = time.monotonic() + _BOOKS_CHECK_LIMIT_S
+		values = {"company": company, "source": source_system}
+		try:
+			frappe.db.commit()
+			for query in _FOREIGN_ENTRIES:
+				for doctype, name in limited_sql(query, values, deadline):
+					return f"{doctype} {name}"
+		except Exception as exc:  # never a pass
+			# "Try later" carries no reason, and Backend-Core gives up after its retry budget: say here why.
+			detail = scrub(f"{type(exc).__name__}: {exc}")
+			frappe.logger(_LOGGER).error({"event": "posting.opening.books_check_failed", "detail": detail})
+			raise OpeningTransient(f"the empty-books check failed: {detail}") from exc
+		return None
+
 	@_reads
 	def stock_history(self, item_codes: list[str], warehouse: str) -> set[str]:
 		"""The Items that already have a live Stock Ledger Entry at ``warehouse``."""
@@ -192,10 +231,21 @@ class FrappeOpeningPort:
 				account_type=r["account_type"] or "",
 				disabled=bool(int(r["disabled"] or 0)),
 				profit_and_loss=r["report_type"] == "Profit and Loss",
-				frozen=r["freeze_account"] == "Yes",
+				frozen=r["freeze_account"] == "Yes" and self._frozen_for_writer(company, r["name"]),
 			)
 			for r in rows
 		}
+
+	def _frozen_for_writer(self, company: str, account: str) -> bool:
+		"""ERPNext's own check of a frozen account: a Company may exempt one role from it."""
+		from erpnext.accounts.doctype.gl_entry.gl_entry import validate_frozen_account
+
+		with as_opening_writer():
+			try:
+				validate_frozen_account(company, account)
+			except frappe.ValidationError:
+				return True
+		return False
 
 	@_reads
 	def check_posting_date(self, doctype: str, company: str, posting_date: str) -> None:

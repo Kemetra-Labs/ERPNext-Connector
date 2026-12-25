@@ -235,6 +235,15 @@ class TestOpeningRecoveryOnBench(OpeningBenchCase):
 		frappe.db.set_value("Account", self.cash, "freeze_account", "Yes")
 		self._refused(self._ledger(), "account_not_allowed")
 		self._nothing_of_the_ledger(parties)
+		frappe.db.set_value("Company", self.company, "role_allowed_for_frozen_entries", "Accounts Manager")
+		self._refused(self._ledger(), "account_not_allowed")
+		self._nothing_of_the_ledger(parties)
+
+	def test_a_frozen_account_takes_the_ledger_when_the_company_exempts_the_opening_writer(self):
+		self.assertEqual(self._post(self._stock_item())[0], "posted")
+		frappe.db.set_value("Account", self.cash, "freeze_account", "Yes")
+		frappe.db.set_value("Company", self.company, "role_allowed_for_frozen_entries", "RT Opening Writer")
+		self.assertEqual(self._post(self._ledger())[0], "posted")
 
 	def test_a_party_or_bill_erpnext_would_refuse_stops_the_ledger_before_its_first_document(self):
 		self.assertEqual(self._post(self._stock_item())[0], "posted")

@@ -52,7 +52,7 @@ class BalanceSource(Protocol):
 
 	def supplier_totals(self, limit: int) -> list[SupplierTotal]: ...
 
-	def books(self) -> Books:
+	def books(self, with_checks: bool = False) -> Books:
 		"""Whole or an error. Only after :meth:`currency`, which finds the Company."""
 		...
 

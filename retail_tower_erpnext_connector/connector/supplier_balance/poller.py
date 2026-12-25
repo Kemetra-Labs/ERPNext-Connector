@@ -109,7 +109,9 @@ def _read(request, request_id: str):
 		wanted = request.opening_source_system
 		return replace(
 			report,
-			books=_extra("books", source.books, request, request_id) if request.include_books else None,
+			books=_extra("books", lambda: source.books(request.include_books_checks), request, request_id)
+			if request.include_books
+			else None,
 			opening_documents=_extra(
 				"opening_documents", lambda: source.opening_documents(wanted), request, request_id
 			)
@@ -126,7 +128,7 @@ def _extra(part: str, read, request, request_id: str):
 		return read()
 	except Exception as exc:
 		event = f"supplier_balance.{part}.left_out"
-		slow = exc.args[:1] == (_STATEMENT_TIMEOUT,)
+		slow = isinstance(exc, TimeoutError) or exc.args[:1] == (_STATEMENT_TIMEOUT,)
 		if slow or isinstance(exc, TooManyOpeningDocuments):
 			# A very large site: expected, and every reading would alert.
 			detail = "time limit" if slow else "too many"

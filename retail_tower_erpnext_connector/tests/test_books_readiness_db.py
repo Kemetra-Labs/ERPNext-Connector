@@ -120,6 +120,20 @@ class TestBooksReadinessOnBench(unittest.TestCase):
 		self.assertEqual(self._live("GL Entry"), 4)
 		self.assertTrue(self._books().has_history)
 
+	def test_the_immutable_ledger_setting_is_told_only_when_asked_and_never_from_the_cache(self):
+		from retail_tower_erpnext_connector.connector.supplier_balance.frappe_glue import FrappeBalanceSource
+
+		source = FrappeBalanceSource()
+		source.currency()
+		self.assertIsNone(source.books().immutable_ledger)
+		for value in (0, 1, 0):
+			frappe.db.sql(
+				"""update tabSingles set value = %s
+				where doctype = 'Accounts Settings' and field = 'enable_immutable_ledger'""",
+				value,
+			)
+			self.assertIs(source.books(with_checks=True).immutable_ledger, bool(value))
+
 	def test_goods_at_zero_cost_are_history_without_a_ledger_entry(self):
 		self._insert("Item", item_code=ITEM, item_group="All Item Groups", stock_uom="Nos", is_stock_item=1)
 		warehouse = frappe.db.get_value("Warehouse", {"company": COMPANY, "is_group": 0})
@@ -201,4 +215,6 @@ class TestBooksReadinessOnBench(unittest.TestCase):
 			with self.assertRaises(frappe.db.OperationalError) as caught:
 				source.books()
 		self.assertEqual(caught.exception.args[0], 1969)
+		with mock.patch.object(frappe_glue, "_BOOKS_LIMIT_S", 0), self.assertRaises(TimeoutError):
+			source.books()
 		self.assertFalse(source.books().has_history)

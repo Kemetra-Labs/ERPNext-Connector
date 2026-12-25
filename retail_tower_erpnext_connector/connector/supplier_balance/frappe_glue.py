@@ -21,7 +21,8 @@ Asked for the books too (RTV-88), it also reads, after the balances and under on
 * whether the Company has a live ``GL Entry``, a live ``Stock Ledger Entry`` (goods at zero cost move stock without
   a ledger entry), or a submitted ``POS Invoice`` that is not consolidated (it writes its entries later);
 * the fiscal years ERPNext accepts for the Company, by the rule of ERPNext's own ``get_fiscal_years`` but not from
-  its cache: not disabled, and either for every company or listing this one.
+  its cache: not disabled, and either for every company or listing this one;
+* when asked (RTV-92), whether the site uses ERPNext's immutable ledger, not from the cache either.
 
 Asked for the opening documents (RTV-90), it finds every live document and draft that carries an opening reference
 of the named source, in every Company because the references are unique on the site. Never a party name or an amount.
@@ -35,6 +36,7 @@ from decimal import Decimal
 
 import frappe
 
+from ..limited_sql import limited_sql
 from .contracts import MAX_OPENING_DOCUMENTS, Books, CancelledDocument, OpeningDocument, SupplierTotal
 from .reader import RawDocument
 
@@ -127,7 +129,7 @@ class FrappeBalanceSource:
 		)
 		return [SupplierTotal(r[0], Decimal(r[1])) for r in rows]
 
-	def books(self) -> Books:
+	def books(self, with_checks: bool = False) -> Books:
 		if self._company is None:
 			raise ValueError("the site has no default Company")
 		deadline = time.monotonic() + _BOOKS_LIMIT_S
@@ -146,7 +148,12 @@ class FrappeBalanceSource:
 			""",
 			deadline,
 		)
-		return Books(has_history, tuple((start, end) for start, end in years))
+		immutable = (
+			bool(frappe.db.get_single_value("Accounts Settings", "enable_immutable_ledger", cache=False))
+			if with_checks
+			else None
+		)
+		return Books(has_history, tuple((start, end) for start, end in years), immutable)
 
 	def opening_documents(self, source_system: str) -> tuple[OpeningDocument, ...]:
 		deadline = time.monotonic() + _OPENING_LIMIT_S
@@ -192,8 +199,4 @@ class FrappeBalanceSource:
 		return locked | {row[0] for row in queued}
 
 	def _limited(self, query: str, deadline: float, **values) -> list:
-		seconds = max(deadline - time.monotonic(), 0.05)  # 0 would mean no limit
-		return frappe.db.sql(
-			f"set statement max_statement_time = {seconds:.3f} for {query}",
-			{"company": self._company, **values},
-		)
+		return limited_sql(query, {"company": self._company, **values}, deadline)

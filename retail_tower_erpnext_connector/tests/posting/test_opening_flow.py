@@ -60,6 +60,9 @@ class _Port:
 		self.quantity_decimals = 3
 		self.rounding = ROUND_HALF_EVEN
 		self.closed: set[tuple[str, str]] = set()
+		self.foreign: str | None = None
+		self.books_unreadable = False
+		self.books_checks = 0
 		self._n = 0
 
 	def indexes_ready(self):
@@ -85,6 +88,13 @@ class _Port:
 
 	def warehouse_problem(self, warehouse, company):
 		return None
+
+	def foreign_entry(self, company, source_system):
+		assert (company, source_system) == ("RT Co", "retail-tower")
+		self.books_checks += 1
+		if self.books_unreadable:
+			raise of.OpeningTransient("the empty-books check failed")
+		return self.foreign
 
 	def stock_history(self, codes, warehouse):
 		return {code for code in codes if code in self.history}
@@ -593,3 +603,82 @@ class TestOpeningLedger:
 		outcome, client, _ = _run(port, _item(ledger_wire()))
 		assert outcome == "permanently_rejected"
 		assert client.last["reason"]["category"] == "other"
+
+
+# ---------------------------------------------------------------------------------------------
+# requireEmptyBooks (RTV-92)
+# ---------------------------------------------------------------------------------------------
+
+
+def _dated(wire: dict) -> c.PostingWorkItem:
+	"""The item of a business with a books start date."""
+	body = "openingStock" if wire["kind"] == "opening_stock" else "openingLedger"
+	return _item(wire, lambda w: w[body].update(requireEmptyBooks=True))
+
+
+class TestEmptyBooks:
+	def test_empty_books_let_the_whole_opening_in(self) -> None:
+		port = _Port()
+		assert [_run(port, _dated(w))[0] for w in (stock_wire(), ledger_wire())] == ["posted", "posted"]
+		assert port.books_checks == 2
+
+	def test_a_foreign_document_stops_every_part_by_name_and_all_post_after_it_is_gone(self) -> None:
+		port = _Port()
+		port.foreign = "Journal Entry ACC-JV-1"
+		_, client, _ = _run(port, _dated(stock_wire()))
+		assert _rejected_code(client) == "books_not_empty" and not port.submitted
+		assert "Journal Entry ACC-JV-1" in client.last["reason"]["message"]
+		assert client.last["reason"]["category"] == "validation"
+		port.foreign = None
+		_run(port, _dated(stock_wire()))
+		port.foreign = "Sales Invoice SINV-1"
+		port.to_balance += 7  # the foreign document also moved Temporary Opening: it is named all the same
+		before = (len(port.submitted), dict(port.parties))
+		_, client, _ = _run(port, _dated(ledger_wire()))
+		assert _rejected_code(client) == "books_not_empty"
+		assert (len(port.submitted), port.parties) == before
+		port.foreign = None
+		port.to_balance -= 7
+		assert _run(port, _dated(ledger_wire()))[0] == "posted"
+
+	def test_a_check_that_fails_is_try_later_never_a_pass(self) -> None:
+		port = _Port()
+		port.books_unreadable = True
+		assert _run(port, _dated(stock_wire()))[0] == "failed_transient" and not port.submitted
+		port.books_unreadable = False
+		_run(port, _dated(stock_wire()))
+		port.books_unreadable = True
+		assert _run(port, _dated(ledger_wire()))[0] == "failed_transient" and len(port.submitted) == 1
+
+	def test_an_opening_that_is_in_is_not_checked_again(self) -> None:
+		port = _Port()
+		items = [_dated(stock_wire()), _dated(ledger_wire())]
+		for item in items:
+			_run(port, item)
+		port.foreign, port.books_checks, posted = "Sales Invoice SINV-1", 0, len(port.submitted)
+		assert [_run(port, item)[0] for item in items] == ["posted", "posted"]
+		assert (port.books_checks, len(port.submitted)) == (0, posted)
+
+	def test_a_ledger_that_stopped_halfway_is_never_reported_as_not_posted(self) -> None:
+		port = _Port()
+		_run(port, _dated(stock_wire()))
+		_run(port, _dated(ledger_wire()))
+		journal = next(k for k in port.docs if k[0] == of.JOURNAL_ENTRY)
+		del port.docs[journal]
+		port.foreign = "Sales Invoice SINV-1"
+		outcome, client, _ = _run(port, _dated(ledger_wire()))
+		assert outcome == "reconciliation_required"
+		assert "books_not_empty" in client.last["reason"]["message"]
+
+	def test_without_the_field_nothing_is_checked(self) -> None:
+		port = _Port()
+		port.foreign = "Sales Invoice SINV-1"
+		assert [_run(port, _item(w))[0] for w in (stock_wire(), ledger_wire())] == ["posted", "posted"]
+		assert port.books_checks == 0
+
+	@pytest.mark.parametrize("value", [False, None, "true", 1])
+	@pytest.mark.parametrize("wire", [stock_wire, ledger_wire])
+	def test_any_other_value_is_malformed(self, wire, value) -> None:
+		body = "openingStock" if wire is stock_wire else "openingLedger"
+		with pytest.raises(ValueError, match="requireEmptyBooks"):
+			_item(wire(), lambda w: w[body].update(requireEmptyBooks=value))

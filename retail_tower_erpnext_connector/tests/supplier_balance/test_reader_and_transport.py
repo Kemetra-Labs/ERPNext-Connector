@@ -58,9 +58,12 @@ class _Source:
 	def supplier_totals(self, limit):
 		return [c.SupplierTotal(SUPPLIER, Decimal("1200.000000000"))][:limit]
 
-	def books(self):
+	immutable = False
+
+	def books(self, with_checks=False):
 		self.books_read += 1
-		return c.Books(False, ((date(2027, 1, 1), date(2027, 12, 31)),))
+		years = ((date(2027, 1, 1), date(2027, 12, 31)),)
+		return c.Books(False, years, self.immutable if with_checks else None)
 
 	def opening_documents(self, source_system):
 		return (
