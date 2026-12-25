@@ -363,6 +363,10 @@ class ProvisioningEngine:
 		# Backend-Core emits an opening work item, which it does only for a lab or synthetic tenant (RT-1702).
 		if state.get("opening_writer_pending"):
 			self._gw.site_op(site, "ensure_opening_writer")
+		# RTV-111: the drawer cash write identity (drawer_cash_writer.py), the same way. It writes nothing until
+		# Backend-Core emits a `drawer_cash` item, which it does not do yet.
+		if state.get("drawer_cash_writer_pending"):
+			self._gw.site_op(site, "ensure_drawer_cash_writer")
 
 	# --- step 4: the credential ------------------------------------------------------------------
 	def _credential_bound(self, request) -> None:
@@ -415,6 +419,7 @@ class ProvisioningEngine:
 			"batch items": bool(state.get("batch_items_enabled")),
 			"finance reader": state.get("finance_reader_pending") == [],
 			"opening writer": state.get("opening_writer_pending") == [],
+			"drawer cash writer": state.get("drawer_cash_writer_pending") == [],
 		}
 		if request.vat_registered is not None:
 			checks["vat"] = _vat_held(state, request)

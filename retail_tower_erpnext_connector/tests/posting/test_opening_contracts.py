@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from retail_tower_erpnext_connector.connector.health.heartbeat import (
+	HELD_BACK_KINDS,
 	OPENING_KINDS,
 	advertised_work_item_kinds,
 )
@@ -178,4 +179,6 @@ def test_opening_kinds_are_advertised_only_on_a_site_with_the_opening_write_iden
 	assert {"opening_stock", "opening_ledger"} == OPENING_KINDS <= set(c.WORK_ITEM_KINDS)
 	assert not OPENING_KINDS & set(advertised_work_item_kinds())
 	assert not OPENING_KINDS & set(advertised_work_item_kinds(opening_writer_ready=False))
-	assert set(advertised_work_item_kinds(opening_writer_ready=True)) == set(c.WORK_ITEM_KINDS)
+	assert (
+		set(advertised_work_item_kinds(opening_writer_ready=True)) == set(c.WORK_ITEM_KINDS) - HELD_BACK_KINDS
+	)

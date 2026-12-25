@@ -24,6 +24,7 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
+from . import drawer_cash_writer as dcw
 from . import finance_reader as fr
 from . import opening_writer as ow
 from . import vat
@@ -53,6 +54,7 @@ def run(spec: dict) -> dict:
 		"bootstrap_stores": lambda a, s: bootstrap_stores(a),
 		"ensure_finance_reader": lambda a, s: ensure_finance_reader(a),
 		"ensure_opening_writer": lambda a, s: ensure_opening_writer(a),
+		"ensure_drawer_cash_writer": lambda a, s: ensure_drawer_cash_writer(a),
 		"ensure_vat": lambda a, s: ensure_vat(a),
 		"bind_credential": lambda a, s: bind_credential(a, s),
 		"stage_pending_credential": lambda a, s: stage_pending_credential(a, s),
@@ -116,6 +118,9 @@ def inspect() -> dict:
 			]
 			out["opening_writer_pending"] = [  # RT-1703: what the opening write identity still lacks
 				str(a) for a in ow.plan(observe_opening_writer(out["companies"][0]))
+			]
+			out["drawer_cash_writer_pending"] = [  # RTV-111: the same for the drawer cash write identity
+				str(a) for a in dcw.plan(observe_drawer_cash_writer(out["companies"][0]))
 			]
 			out["vat"] = _vat_state(out["companies"][0])  # RT-1688: structure pending + the switch
 	if "retail_tower_erpnext_connector" in apps:
@@ -426,6 +431,11 @@ def observe_opening_writer(company: str) -> fr.Observed:
 	return _observe_identity(ow.IDENTITY, company)
 
 
+def observe_drawer_cash_writer(company: str) -> fr.Observed:
+	"""Read what the site holds of the drawer cash write identity (no writes)."""
+	return _observe_identity(dcw.IDENTITY, company)
+
+
 def _observe_identity(identity: fr.Identity, company: str) -> fr.Observed:
 	import frappe
 
@@ -508,6 +518,19 @@ def ensure_opening_writer(args: dict) -> dict:
 	_commit()
 	frappe.clear_cache()
 	return {"ok": True, "version": ow.VERSION, "company": company, "applied": [str(a) for a in actions]}
+
+
+def ensure_drawer_cash_writer(args: dict) -> dict:
+	"""RTV-111: bring the drawer cash write identity to ``drawer_cash_writer.VERSION``, the same way."""
+	import frappe
+
+	company = _one_company(args)
+	actions = dcw.plan(observe_drawer_cash_writer(company))
+	for action in actions:
+		_DRAWER_CASH_WRITER_APPLY[action.kind](action.target)
+	_commit()
+	frappe.clear_cache()
+	return {"ok": True, "version": dcw.VERSION, "company": company, "applied": [str(a) for a in actions]}
 
 
 def _ensure_role(role: str) -> None:
@@ -653,6 +676,7 @@ def _identity_apply(identity: fr.Identity) -> dict:
 
 _FINANCE_READER_APPLY = _identity_apply(fr.IDENTITY)
 _OPENING_WRITER_APPLY = _identity_apply(ow.IDENTITY)
+_DRAWER_CASH_WRITER_APPLY = _identity_apply(dcw.IDENTITY)
 
 
 def _site_naive(iso: str):

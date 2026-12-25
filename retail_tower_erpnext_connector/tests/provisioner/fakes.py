@@ -568,6 +568,7 @@ class FakeGateway:
 		"enable_scheduler": "scheduler",
 		"ensure_finance_reader": "finance_reader",
 		"ensure_opening_writer": "opening_writer",
+		"ensure_drawer_cash_writer": "drawer_cash_writer",
 	}
 
 	@staticmethod
@@ -686,6 +687,10 @@ class FakeGateway:
 					"opening_writer_pending": []
 					if s.get("opening_writer")
 					else ["ensure_role:RT Opening Writer"],
+					# RTV-111: what the drawer cash write identity lacks
+					"drawer_cash_writer_pending": []
+					if s.get("drawer_cash_writer")
+					else ["ensure_role:RT Drawer Cash Writer"],
 				}
 				if len(s["companies"]) == 1
 				else {}

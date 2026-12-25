@@ -34,10 +34,9 @@ from ..posting.contracts import WORK_ITEM_KINDS
 from ..text import error_code
 from .back_dated_role import BackDatedRole
 
-# RT-1692 held the purchase kinds back here until this build posted them. It posts all four now, and
-# connector-health 1.4.0-draft (RT-1691) lists them, so nothing is held back. A later kind that parses before it posts
-# goes here until its posting slice lands.
-HELD_BACK_KINDS: frozenset[str] = frozenset()
+# Kinds this build accepts but must not advertise on any site. RTV-111: `drawer_cash` posts, but connector-health does
+# not list it yet, and Backend-Core would refuse a heartbeat that names it.
+HELD_BACK_KINDS: frozenset[str] = frozenset({"drawer_cash"})
 
 # RT-1703: the opening kinds post as the opening write identity, so a site advertises them only once the provisioner
 # has created that identity there (connector-health 1.5.0-draft lists them). Backend-Core emits them only for a lab or
@@ -50,7 +49,7 @@ def advertised_work_item_kinds(*, opening_writer_ready: bool = False) -> tuple[s
 
 	RT-1519: connector-health 1.3.0-draft lists the transfer kinds; 1.4.0-draft (RT-1691) lists the purchase kinds,
 	which this Connector posts since RT-1692; 1.5.0-draft (RT-1703) lists the opening kinds, reported only when
-	``opening_writer_ready`` (the site holds the opening write identity).
+	``opening_writer_ready`` (the site holds the opening write identity). ``HELD_BACK_KINDS`` are never reported.
 	"""
 	held = HELD_BACK_KINDS | (frozenset() if opening_writer_ready else OPENING_KINDS)
 	return tuple(sorted(WORK_ITEM_KINDS - held))

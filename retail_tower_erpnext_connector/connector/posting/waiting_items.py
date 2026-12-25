@@ -40,7 +40,9 @@ _LONGEST_WAIT = 8 * _HOUR
 _NOT_POSTED = frozenset({"permanently_rejected", "failed_transient"})
 # The kinds that never bring stock in. Behind any other waiting kind, a "no" can be a mere lack of its stock. A transfer
 # dispatch is not one of them: Backend-Core offers the receipt at the other store only after the dispatch is posted.
-_BRINGS_NO_STOCK = frozenset({"sale_post", "purchase_return", "supplier_payment", "opening_ledger"})
+_BRINGS_NO_STOCK = frozenset(
+	{"sale_post", "purchase_return", "supplier_payment", "opening_ledger", "drawer_cash"}
+)
 
 
 class AnswerWithheld(BaseException):

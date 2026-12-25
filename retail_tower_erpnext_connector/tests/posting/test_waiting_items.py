@@ -22,6 +22,7 @@ from retail_tower_erpnext_connector.connector.posting.reasons import FailureKind
 from retail_tower_erpnext_connector.connector.tick_summary import TickSummary
 
 from .test_cursor_persistence import poller  # noqa: F401 (a fixture)
+from .test_drawer_cash_contracts import movement_wire
 from .test_lost_ack import _KINDS
 from .test_worker import _good_item
 
@@ -567,3 +568,13 @@ def test_a_real_sale_names_its_goods():
 def test_a_payment_and_a_purchase_return_name_the_documents_they_belong_to():
 	assert len(wi.documents(_KINDS["supplier_payment"][2]())) > 1
 	assert len(wi.documents(_KINDS["purchase_return"][2]())) > 1
+
+
+def test_drawer_cash_holds_back_no_other_document():
+	"""RTV-111: it moves money only, so ERPNext's "no" to a sale behind it is a real "no"."""
+	waiting = wi.WaitingItems({}, save=lambda entries: None, now=lambda: 0.0, time_limited=True)
+	drawer = t.PostingWorkItem.from_wire(movement_wire())
+	assert wi.item_codes(drawer) == frozenset() and wi.documents(drawer) == {drawer.external_id}
+	waiting.wait(drawer)
+	no = OutcomeAckRequest.permanently_rejected(to_rejection_reason(FailureKind.VALIDATION, message="no"))
+	assert not waiting.withholds(t.PostingWorkItem.from_wire(_good_item("A")), no)

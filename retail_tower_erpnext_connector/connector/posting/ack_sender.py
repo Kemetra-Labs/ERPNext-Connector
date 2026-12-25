@@ -30,6 +30,9 @@ FindDocuments = Callable[[], Iterable[tuple[str, str, int]]]
 class AckSender:
 	"""Sends the acks of one work item in one run. The base of each leg's ``_Acker``."""
 
+	# The errors of a leg after which nothing may be said about the item in this run.
+	ends_the_run: tuple[type[Exception], ...] = ()
+
 	def __init__(
 		self, client: PostingFeedClient, work_item: PostingWorkItem, find_documents: FindDocuments
 	) -> None:
@@ -48,6 +51,8 @@ class AckSender:
 		Every port rolls a failed submit back, so what is found here is committed."""
 		try:
 			found = list(self._find_documents())
+		except self.ends_the_run:
+			raise
 		except Exception:
 			return self.transient()  # unknown: never a guess
 		if not found:

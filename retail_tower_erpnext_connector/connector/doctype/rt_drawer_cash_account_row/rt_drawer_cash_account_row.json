@@ -1,0 +1,51 @@
+{
+ "actions": [],
+ "creation": "2026-12-24 00:00:00.000000",
+ "description": "One drawer cash reason to ERPNext Account row for Connector Settings (RTV-111). A drawer cash fact posts as one Journal Entry between the Cash account and this account. Consumed by connector.drawer_cash_map.parse_drawer_cash_map (fieldnames must match the parser). A reason without a row is refused (unmapped_account): there is no default account.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "reason",
+  "account",
+  "cost_center"
+ ],
+ "fields": [
+  {
+   "fieldname": "reason",
+   "fieldtype": "Select",
+   "options": "safe_deposits\npetty_expense\nother\nover_short",
+   "label": "Reason",
+   "reqd": 1,
+   "in_list_view": 1,
+   "description": "safe_deposits: cash moved to the safe or the bank, and cash brought in for change (the till's bank_drop and float_top_up). petty_expense: small costs paid from the drawer. other: any other cash movement. over_short: the difference between the counted and the expected cash at close."
+  },
+  {
+   "fieldname": "account",
+   "fieldtype": "Link",
+   "options": "Account",
+   "label": "ERPNext Account",
+   "reqd": 1,
+   "in_list_view": 1,
+   "description": "safe_deposits needs a balance sheet account that finance clears when the bank confirms; petty_expense and over_short need a profit and loss account. Bank, customer, supplier, stock and tax accounts and the Cash account itself are refused."
+  },
+  {
+   "fieldname": "cost_center",
+   "fieldtype": "Link",
+   "options": "Cost Center",
+   "label": "Cost Center",
+   "in_list_view": 1,
+   "description": "Optional. A profit and loss account without one uses the Company's default cost center."
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-24 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Connector",
+ "name": "RT Drawer Cash Account Row",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

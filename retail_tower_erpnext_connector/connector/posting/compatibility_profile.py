@@ -89,7 +89,7 @@ PURCHASE_CUSTOM_FIELDS = (
 )
 
 # RT-1703: the opening Journal Entry's provenance fields and the Customer mirror key. NOT in REQUIRED_CUSTOM_FIELDS:
-# only the two opening kinds pause without them.
+# only the two opening kinds pause without them (and drawer cash, RTV-111, by its own index check).
 OPENING_CUSTOM_FIELDS = (
 	"Journal Entry-rt_source_system",
 	"Journal Entry-rt_external_id",

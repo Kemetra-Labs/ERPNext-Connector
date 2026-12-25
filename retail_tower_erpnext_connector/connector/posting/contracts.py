@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.23.0-draft, including the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.24.0-draft, including the RTV-111 drawer cash body, the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -52,6 +52,8 @@ WORK_ITEM_KINDS: frozenset[str] = frozenset(
 		# opening write identity lands, so Backend-Core does not emit them yet.
 		"opening_stock",
 		"opening_ledger",
+		# RTV-111 (posting feed 1.24.0-draft): parsed and posted here, held back from the heartbeat.
+		"drawer_cash",
 	}
 )
 
@@ -1710,6 +1712,85 @@ class OpeningLedgerPosting:
 		)
 
 
+# RTV-111 (posting feed 1.24.0-draft): one drawer cash fact of a shift.
+DRAWER_CASH_FACTS: frozenset[str] = frozenset({"movement", "variance"})
+DRAWER_CASH_DIRECTIONS: frozenset[str] = frozenset({"in", "out"})
+DRAWER_CASH_REASONS: frozenset[str] = frozenset({"bank_drop", "float_top_up", "petty_expense", "other"})
+_DRAWER_CASH_KEYS = (
+	"fact",
+	"shiftRef",
+	"movementRef",
+	"storeId",
+	"direction",
+	"reasonCode",
+	"amount",
+	"currencyCode",
+	"occurredAt",
+	"dateCorrected",
+)
+
+
+def _one_of(raw: object, allowed: frozenset[str], where: str) -> str:
+	if not isinstance(raw, str) or raw not in allowed:
+		raise ValueError(f"{where} must be one of {sorted(allowed)}, got {raw!r}")
+	return raw
+
+
+def _uuid(raw: object, where: str) -> str:
+	if not isinstance(raw, str) or not re.fullmatch(_OPENING_UUID_RE, raw):
+		raise ValueError(f"{where} must be a lower-case UUID, got {raw!r}")
+	return raw
+
+
+@dataclass(frozen=True)
+class DrawerCashPosting:
+	"""012 ``DrawerCashPosting``: cash put in or taken out during a shift, or the count's difference at close.
+
+	``movement_ref`` and ``reason_code`` are set for a movement and None for a variance. ``occurred_at`` is evidence
+	only: the entry is dated on the work item's ``businessDate``, which is another day when ``date_corrected``."""
+
+	fact: str
+	shift_ref: str
+	store_id: str
+	direction: str
+	amount: str
+	currency_code: str
+	occurred_at: str
+	movement_ref: str | None = None
+	reason_code: str | None = None
+	date_corrected: bool = False
+
+	@classmethod
+	def from_wire(cls, wire: object) -> DrawerCashPosting:
+		wire = _require_object(wire, "DrawerCashPosting")
+		_reject_unknown_keys(wire, _DRAWER_CASH_KEYS, "DrawerCashPosting", "drawer cash")
+		fact = _one_of(wire["fact"], DRAWER_CASH_FACTS, "DrawerCashPosting.fact")
+		movement_ref, reason_code = None, None
+		if fact == "movement":
+			movement_ref = _uuid(wire.get("movementRef"), "DrawerCashPosting.movementRef")
+			reason_code = _one_of(wire.get("reasonCode"), DRAWER_CASH_REASONS, "DrawerCashPosting.reasonCode")
+		elif "movementRef" in wire or "reasonCode" in wire:
+			raise ValueError("a variance carries no movementRef and no reasonCode")
+		occurred_at = wire["occurredAt"]
+		if not isinstance(occurred_at, str) or not _RFC3339_DATE_TIME_RE.match(occurred_at):
+			raise ValueError(f"DrawerCashPosting.occurredAt must be a date-time, got {occurred_at!r}")
+		date_corrected = wire.get("dateCorrected", False)
+		if not isinstance(date_corrected, bool):
+			raise ValueError(f"DrawerCashPosting.dateCorrected must be a boolean, got {date_corrected!r}")
+		return cls(
+			fact=fact,
+			shift_ref=_uuid(wire["shiftRef"], "DrawerCashPosting.shiftRef"),
+			store_id=_uuid(wire["storeId"], "DrawerCashPosting.storeId"),
+			direction=_one_of(wire["direction"], DRAWER_CASH_DIRECTIONS, "DrawerCashPosting.direction"),
+			amount=_positive_amount(wire, "amount", "DrawerCashPosting"),
+			currency_code=_currency(wire["currencyCode"], "DrawerCashPosting.currencyCode"),
+			occurred_at=occurred_at,
+			movement_ref=movement_ref,
+			reason_code=reason_code,
+			date_corrected=date_corrected,
+		)
+
+
 @dataclass(frozen=True)
 class CountRefusal:
 	"""012 ``CountRefusal`` — a typed refusal that rides an existing ack category."""
@@ -1759,6 +1840,7 @@ _BODY_OF_KIND = {
 	"purchase_return": "purchaseReturn",
 	"opening_stock": "openingStock",
 	"opening_ledger": "openingLedger",
+	"drawer_cash": "drawerCash",
 }
 _BODY_PARSERS = {
 	"count": lambda raw: CountPosting.from_wire(raw),
@@ -1770,6 +1852,7 @@ _BODY_PARSERS = {
 	"purchaseReturn": lambda raw: PurchaseReturnPosting.from_wire(raw),
 	"openingStock": lambda raw: OpeningStockPosting.from_wire(raw),
 	"openingLedger": lambda raw: OpeningLedgerPosting.from_wire(raw),
+	"drawerCash": lambda raw: DrawerCashPosting.from_wire(raw),
 }
 
 
@@ -1821,6 +1904,8 @@ class PostingWorkItem:
 	# RT-1703: the body of an opening kind (``sale`` is then None).
 	opening_stock: OpeningStockPosting | None = None
 	opening_ledger: OpeningLedgerPosting | None = None
+	# RTV-111: the body of a ``drawer_cash`` item (``sale`` is then None).
+	drawer_cash: DrawerCashPosting | None = None
 	# RTV-70: the site's zone at a count's approval (1.23.0-draft); None from an older Backend-Core.
 	site_timezone: str | None = None
 
@@ -1845,6 +1930,7 @@ class PostingWorkItem:
 				"purchaseReturn": wire.get("purchaseReturn"),
 				"openingStock": wire.get("openingStock"),
 				"openingLedger": wire.get("openingLedger"),
+				"drawerCash": wire.get("drawerCash"),
 			},
 		)
 		sale = None if raw_sale is None else Sale.from_wire(raw_sale)  # type: ignore[arg-type]
@@ -1871,6 +1957,7 @@ class PostingWorkItem:
 			purchase_return=parsed.get("purchaseReturn"),  # type: ignore[arg-type]
 			opening_stock=parsed.get("openingStock"),  # type: ignore[arg-type]
 			opening_ledger=parsed.get("openingLedger"),  # type: ignore[arg-type]
+			drawer_cash=parsed.get("drawerCash"),  # type: ignore[arg-type]
 			site_timezone=_parse_site_timezone(wire.get("siteTimezone")),
 		)
 

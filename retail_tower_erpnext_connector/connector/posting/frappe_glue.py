@@ -668,6 +668,13 @@ def post_work_item(
 			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
 		)
 
+	# RTV-111: a drawer cash fact of a shift posts as one Journal Entry through its own leg. The heartbeat holds the
+	# kind back, so Backend-Core does not emit it yet.
+	if work_item.kind == "drawer_cash":
+		return _post_drawer_cash(
+			work_item, client=client, store=store, tenders=tenders, correlation_id=correlation_id
+		)
+
 	key = key_for(work_item)
 
 	# T041 — idempotent replay: an already-posted key echoes the existing documentRef.
@@ -820,6 +827,29 @@ def _post_opening(
 		work_item, client=client, store=store, port=FrappeOpeningPort(), uom_map=uom_map
 	)
 	_log_signal("posting.opening", work_item, correlation_id, outcome=outcome)
+	return outcome
+
+
+def _post_drawer_cash(
+	work_item: PostingWorkItem,
+	*,
+	client: PostingFeedClient,
+	store: IdempotencyStore,
+	tenders: TenderModeMap,
+	correlation_id: str,
+) -> str:
+	"""RTV-111 — post one drawer cash fact (the port reads and writes ERPNext)."""
+	from .drawer_cash_flow import post_drawer_cash_work_item
+	from .frappe_drawer_cash_port import FrappeDrawerCashPort
+
+	try:
+		cash_mode = tenders.resolve("cash")
+	except UnmappedTender:
+		cash_mode = None  # the leg refuses it, after it has looked for an entry that already posted
+	outcome = post_drawer_cash_work_item(
+		work_item, client=client, store=store, port=FrappeDrawerCashPort(cash_mode)
+	)
+	_log_signal("posting.drawer_cash", work_item, correlation_id, outcome=outcome)
 	return outcome
 
 

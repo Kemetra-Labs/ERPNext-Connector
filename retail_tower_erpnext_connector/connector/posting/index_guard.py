@@ -55,6 +55,13 @@ PURCHASE_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+# RTV-111: the drawer cash leg's exactly-once index, the Journal Entry one of patches.opening_unique_provenance. A site
+# without it only pauses `drawer_cash` items (``failed_transient``).
+DRAWER_CASH_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+	("Journal Entry", "unique_rt_je_provenance", ("rt_source_system", "rt_external_id")),
+)
+
+
 # RT-1703: the opening kinds' exactly-once indexes: the Stock Reconciliation, Sales Invoice and Purchase Invoice ones
 # they share with the count, sale and purchase legs, plus the Journal Entry and Customer mirror indexes of
 # patches.opening_unique_provenance (kept IN SYNC with its INDEXES). A site without them only pauses the two opening
@@ -64,7 +71,7 @@ OPENING_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 	G5_INDEXES[0],
 	PURCHASE_INDEXES[1],
 	PURCHASE_INDEXES[3],
-	("Journal Entry", "unique_rt_je_provenance", ("rt_source_system", "rt_external_id")),
+	*DRAWER_CASH_INDEXES,
 	("Customer", "rt_customer_ref", ("rt_customer_ref",)),
 )
 

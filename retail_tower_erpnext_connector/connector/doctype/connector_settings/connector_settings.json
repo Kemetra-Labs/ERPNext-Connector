@@ -25,6 +25,7 @@
   "warehouse_map",
   "store_customer_map",
   "tender_mode_map",
+  "drawer_cash_accounts",
   "compatibility_section",
   "posting_currency",
   "compatibility_status",
@@ -166,6 +167,13 @@
    "description": "RT-78 / RT-10 D5: maps each POS tender method to an ERPNext Mode of Payment (with a company account). A sale carrying tenders posts as a paid Sales Invoice; an unmapped method fails closed → validation. May stay empty while sales are tender-unknown (they post unpaid, as before)."
   },
   {
+   "fieldname": "drawer_cash_accounts",
+   "fieldtype": "Table",
+   "options": "RT Drawer Cash Account Row",
+   "label": "Drawer Cash Accounts",
+   "description": "RTV-111: the ERPNext account that takes the other side of each drawer cash fact (cash put in, cash taken out, over or short at close). May stay empty while drawer cash posting is off; a reason without a row is refused, and sales are never affected."
+  },
+  {
    "fieldname": "compatibility_section",
    "fieldtype": "Section Break",
    "label": "Compatibility Profile (RT-379)"
@@ -241,7 +249,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-24 00:00:01.000000",
+ "modified": "2026-12-25 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Connector",
  "name": "Connector Settings",
