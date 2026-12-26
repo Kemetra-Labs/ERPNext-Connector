@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from retail_tower_erpnext_connector.connector.health.heartbeat import advertised_work_item_kinds
 from retail_tower_erpnext_connector.connector.posting import contracts as c
 from retail_tower_erpnext_connector.connector.posting import transfer_flow as tf
 from retail_tower_erpnext_connector.connector.posting import write_off_flow as wf
@@ -251,3 +252,8 @@ _LOSS = AccountFacts("RT", False, False, "Profit and Loss", "")
 )
 def test_which_account_may_take_a_write_off(facts, allowed):
 	assert (account_problem("A", facts, "RT") is None) is allowed
+
+
+def test_the_heartbeat_reports_the_kind() -> None:
+	# RTV-172: connector-health 1.8.0-draft lists it. Backend-Core still emits it only where it is allowed.
+	assert "stock_write_off" in advertised_work_item_kinds()

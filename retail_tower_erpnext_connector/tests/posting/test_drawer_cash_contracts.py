@@ -127,10 +127,11 @@ def test_the_body_is_exclusive_to_its_kind() -> None:
 		c.PostingWorkItem.from_wire({**movement_wire(), "kind": "opening_stock"})
 
 
-def test_no_site_reports_the_kind_yet() -> None:
+def test_only_a_site_with_the_write_identity_reports_the_kind() -> None:
+	# RTV-172: connector-health 1.8.0-draft lists it. Backend-Core still emits it only where it is allowed.
 	assert "drawer_cash" in c.WORK_ITEM_KINDS
-	for ready in (False, True):
-		assert "drawer_cash" not in advertised_work_item_kinds(opening_writer_ready=ready)
+	assert "drawer_cash" not in advertised_work_item_kinds(opening_writer_ready=True)
+	assert "drawer_cash" in advertised_work_item_kinds(drawer_cash_writer_ready=True)
 
 
 @pytest.mark.parametrize("value", [None, 1, "true"])

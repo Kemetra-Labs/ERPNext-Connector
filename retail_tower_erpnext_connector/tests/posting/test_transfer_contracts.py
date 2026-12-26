@@ -269,7 +269,10 @@ class TestHeartbeatAdvertisement:
 		# RT-1703: the opening kinds are advertised only on a site that holds the opening write identity.
 		from retail_tower_erpnext_connector.connector.health.heartbeat import HELD_BACK_KINDS, OPENING_KINDS
 
-		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS - OPENING_KINDS
+		assert set(advertised_work_item_kinds()) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS - OPENING_KINDS - {
+			"drawer_cash"
+		}
 		assert (
-			set(advertised_work_item_kinds(opening_writer_ready=True)) == c.WORK_ITEM_KINDS - HELD_BACK_KINDS
+			set(advertised_work_item_kinds(opening_writer_ready=True, drawer_cash_writer_ready=True))
+			== c.WORK_ITEM_KINDS - HELD_BACK_KINDS
 		)

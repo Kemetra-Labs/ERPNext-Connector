@@ -180,5 +180,6 @@ def test_opening_kinds_are_advertised_only_on_a_site_with_the_opening_write_iden
 	assert not OPENING_KINDS & set(advertised_work_item_kinds())
 	assert not OPENING_KINDS & set(advertised_work_item_kinds(opening_writer_ready=False))
 	assert (
-		set(advertised_work_item_kinds(opening_writer_ready=True)) == set(c.WORK_ITEM_KINDS) - HELD_BACK_KINDS
+		set(advertised_work_item_kinds(opening_writer_ready=True, drawer_cash_writer_ready=True))
+		== set(c.WORK_ITEM_KINDS) - HELD_BACK_KINDS
 	)

@@ -72,6 +72,7 @@ class _Frappe(types.ModuleType):
 		user="rt-connector@x",
 		role_error=None,
 		opening_writer=False,
+		drawer_writer=False,
 		zone="Africa/Cairo",
 	):
 		super().__init__("frappe")
@@ -98,9 +99,18 @@ class _Frappe(types.ModuleType):
 			set_single_value=lambda *a, **k: None,
 			commit=lambda: None,
 			# RT-1703: the opening write identity (connector/posting/opening_writer.writer_ready)
-			get_value=lambda doctype, name, field: 1 if opening_writer and doctype == "User" else None,
-			exists=lambda doctype, filters: opening_writer and doctype == "Has Role",
+			get_value=lambda doctype, name, field: (
+				1 if (opening_writer or drawer_writer) and doctype == "User" else None
+			),
+			exists=lambda doctype, filters: (
+				doctype == "Has Role"
+				and {"RT Opening Writer": opening_writer, "RT Drawer Cash Writer": drawer_writer}[
+					filters["role"]
+				]
+			),
 		)
+		# RTV-172: the drawer cash identity also needs its Journal Entry rights (drawer_cash_writer.writer_ready).
+		self.has_permission = lambda doctype, right, user: drawer_writer
 		self.exceptions = types.SimpleNamespace()
 
 		def _zone():
@@ -218,6 +228,7 @@ class TestBeat:
 			"purchase_return",
 			"reversal",
 			"sale_post",
+			"stock_write_off",
 			"supplier_payment",
 			"transfer_dispatch",
 			"transfer_receive",
@@ -228,6 +239,13 @@ class TestBeat:
 		load(fake, requests).run_heartbeat()
 		kinds = requests.calls[0]["json"]["acceptedWorkItemKinds"]
 		assert {"opening_stock", "opening_ledger"} <= set(kinds) and kinds == sorted(kinds)
+		assert "drawer_cash" not in kinds
+
+	def test_a_site_with_the_drawer_cash_write_identity_also_reports_drawer_cash(self, load):
+		fake, requests = _Frappe(drawer_writer=True), _Requests()
+		load(fake, requests).run_heartbeat()
+		kinds = requests.calls[0]["json"]["acceptedWorkItemKinds"]
+		assert "drawer_cash" in kinds and "opening_stock" not in kinds and kinds == sorted(kinds)
 
 
 class TestBackDatedRole:

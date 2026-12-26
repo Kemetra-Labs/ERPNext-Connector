@@ -710,8 +710,8 @@ def post_work_item(
 
 	# RT-1514: a `transfer_dispatch` or `transfer_receive` item posts a native Stock Entry through its own leg,
 	# which does its own Draft-aware provenance lookup (the Posting Log replay guard below is for sales).
-	# RTV-32: a `stock_write_off` item is the same kind of Stock Entry ("Material Issue"), through its own leg. The
-	# heartbeat holds that kind back, so Backend-Core does not emit it yet.
+	# RTV-32: a `stock_write_off` item is the same kind of Stock Entry ("Material Issue"), through its own leg.
+	# Backend-Core does not emit it until its release default and the tenant switch allow it.
 	if work_item.kind in ("transfer_dispatch", "transfer_receive", "stock_write_off"):
 		leg = _post_write_off if work_item.kind == "stock_write_off" else _post_transfer
 		return leg(work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id)
@@ -732,8 +732,8 @@ def post_work_item(
 			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
 		)
 
-	# RTV-111: a drawer cash fact of a shift posts as one Journal Entry through its own leg. The heartbeat holds the
-	# kind back, so Backend-Core does not emit it yet.
+	# RTV-111: a drawer cash fact of a shift posts as one Journal Entry through its own leg. Backend-Core does not
+	# emit it until its release default and the tenant switch allow it.
 	if work_item.kind == "drawer_cash":
 		return _post_drawer_cash(
 			work_item, client=client, store=store, tenders=tenders, correlation_id=correlation_id

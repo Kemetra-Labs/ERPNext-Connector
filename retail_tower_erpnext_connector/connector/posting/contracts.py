@@ -52,9 +52,9 @@ WORK_ITEM_KINDS: frozenset[str] = frozenset(
 		# opening write identity lands, so Backend-Core does not emit them yet.
 		"opening_stock",
 		"opening_ledger",
-		# RTV-111 (posting feed 1.24.0-draft): parsed and posted here, held back from the heartbeat.
+		# RTV-111 (posting feed 1.24.0-draft): parsed, posted and reported (connector-health 1.8.0-draft, RTV-172).
 		"drawer_cash",
-		# RTV-32 (posting feed 1.29.0-draft): parsed and posted here, held back from the heartbeat.
+		# RTV-32 (posting feed 1.29.0-draft): parsed, posted and reported (connector-health 1.8.0-draft, RTV-172).
 		"stock_write_off",
 	}
 )

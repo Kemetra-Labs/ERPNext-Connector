@@ -34,9 +34,9 @@ from ..posting.contracts import WORK_ITEM_KINDS
 from ..text import error_code
 from .back_dated_role import BackDatedRole
 
-# Kinds this build accepts but must not advertise on any site. RTV-111: `drawer_cash` posts, but connector-health does
-# not list it yet, and Backend-Core would refuse a heartbeat that names it. RTV-32: `stock_write_off` the same.
-HELD_BACK_KINDS: frozenset[str] = frozenset({"drawer_cash", "stock_write_off"})
+# Kinds this build accepts but must not advertise on any site: a kind `connector-health.yaml` does not list, which
+# Backend-Core would refuse in a heartbeat. None now (RTV-172 listed `drawer_cash` and `stock_write_off`).
+HELD_BACK_KINDS: frozenset[str] = frozenset()
 
 # RT-1703: the opening kinds post as the opening write identity, so a site advertises them only once the provisioner
 # has created that identity there (connector-health 1.5.0-draft lists them). Backend-Core emits them only for a lab or
@@ -44,14 +44,20 @@ HELD_BACK_KINDS: frozenset[str] = frozenset({"drawer_cash", "stock_write_off"})
 OPENING_KINDS: frozenset[str] = frozenset({"opening_stock", "opening_ledger"})
 
 
-def advertised_work_item_kinds(*, opening_writer_ready: bool = False) -> tuple[str, ...]:
+def advertised_work_item_kinds(
+	*, opening_writer_ready: bool = False, drawer_cash_writer_ready: bool = False
+) -> tuple[str, ...]:
 	"""The ``acceptedWorkItemKinds`` this Connector reports: every kind it accepts and can post on this site.
 
 	RT-1519: connector-health 1.3.0-draft lists the transfer kinds; 1.4.0-draft (RT-1691) lists the purchase kinds,
 	which this Connector posts since RT-1692; 1.5.0-draft (RT-1703) lists the opening kinds, reported only when
-	``opening_writer_ready`` (the site holds the opening write identity). ``HELD_BACK_KINDS`` are never reported.
+	``opening_writer_ready`` (the site holds the opening write identity); 1.8.0-draft (RTV-172) lists
+	``stock_write_off``, and ``drawer_cash``, reported only when ``drawer_cash_writer_ready`` (the site holds the
+	drawer cash write identity). ``HELD_BACK_KINDS`` are never reported.
 	"""
 	held = HELD_BACK_KINDS | (frozenset() if opening_writer_ready else OPENING_KINDS)
+	if not drawer_cash_writer_ready:
+		held |= {"drawer_cash"}
 	return tuple(sorted(WORK_ITEM_KINDS - held))
 
 
