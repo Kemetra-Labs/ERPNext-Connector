@@ -534,7 +534,9 @@ def build_opening_journal(
 		"company": company,
 		"posting_date": planned.stamp[0],
 		"multi_currency": 0,
-		"user_remark": f"Opening balances signed by {accountant}",
+		# As in drawer_cash_flow: `remark` is on the form and in the ledger, the flag keeps ERPNext from rewriting it.
+		"custom_remark": 1,
+		"remark": f"Opening balances signed by {accountant}",
 		"rt_source_system": source_system,
 		"rt_external_id": planned.external_id,
 		"accounts": [

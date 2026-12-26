@@ -393,6 +393,8 @@ class TestOpeningLedger:
 		assert (si["posting_date"], si["due_date"]) == ("2026-11-20", "2026-12-20")
 		assert pi["bill_no"] == "BILL-9" and pi["items"][0]["expense_account"] == _TO
 		assert je["voucher_type"] == "Opening Entry" and je["is_opening"] == "Yes"
+		# ERPNext hides `user_remark`; `remark` is what the form and the ledger show (RTV-139).
+		assert je["custom_remark"] == 1 and je["remark"].startswith("Opening balances signed by ")
 		assert je["accounts"][-1] == {
 			"account": _TO,
 			"debit_in_account_currency": "600",

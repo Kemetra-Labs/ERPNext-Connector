@@ -248,6 +248,11 @@ class TestOpeningBalancesOnBench(OpeningBenchCase):
 		self.assertEqual(ack["documentRef"]["doctype"], "Journal Entry")
 		je = frappe.get_doc("Journal Entry", ack["documentRef"]["name"])
 		self.assertEqual((je.docstatus, je.voucher_type, je.is_opening), (1, "Opening Entry", "Yes"))
+		# RTV-139: the accountant's name is where the form and the ledger show it; ERPNext hides `user_remark`.
+		signed = "Opening balances signed by Bench Accountant"
+		self.assertEqual(je.remark, signed)
+		ledger = frappe.get_all("GL Entry", filters={"voucher_no": je.name}, pluck="remarks")
+		self.assertEqual(set(ledger), {signed})
 		si_name = _first(
 			"Sales Invoice", {"rt_source_system": SOURCE, "rt_external_id": ["like", "%#receivable:R1"]}
 		)
@@ -286,6 +291,10 @@ class TestOpeningBalancesOnBench(OpeningBenchCase):
 		self.assertEqual(Decimal(str(out["stock_value_difference"])), Decimal("-50"))
 
 		# A replay of both items echoes the same documents and creates nothing.
+		# The journal carries its text the way an entry posted before RTV-139 did: it is still found and confirmed.
+		frappe.db.set_value(
+			"Journal Entry", je.name, {"custom_remark": 0, "remark": "", "user_remark": signed}
+		)
 		self.assertEqual(self._post(self._stock_item())[0], "posted")
 		again, ack2 = self._post(self._ledger_item())
 		self.assertEqual((again, ack2["documentRef"]["name"]), ("posted", je.name))
