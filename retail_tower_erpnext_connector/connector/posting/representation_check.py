@@ -12,7 +12,7 @@ Retail Tower is the pricing authority (Pricing 656-659). ``ignore_pricing_rule``
   ``discount_percentage`` = 0) and no margin (empty ``margin_type``, ``margin_rate_or_amount`` = 0).
   An extra row (e.g. a free item) or a missing one is a mismatch. When the VAT row was sent, the line's
   ``item_tax_template`` too: ERPNext fills in or replaces it from the Item or Item Group, which changes
-  the VAT inside an unchanged total.
+  the VAT inside an unchanged total. So is the VAT rate that applies to the line (RTV-134), on a replay too.
 * **per document**: currency (ERPNext v15 holds it on the parent, not on Sales Invoice Item),
   customer and company (set explicitly in the payload: the site default for a sale, the original
   invoice's for a credit note); ``ignore_pricing_rule`` = 1 (RT-377); no tax row (D4: Retail Tower
@@ -44,13 +44,13 @@ This module imports NO frappe.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from itertools import chain
 
 from .contracts import PostingWorkItem
 from .vat_policy import CHARGE_TYPE as _VAT_CHARGE_TYPE
-from .vat_policy import expected_tax_rows
+from .vat_policy import effective_rate, expected_tax_rows
 
 PREFIX = "representation:"
 
@@ -88,6 +88,9 @@ class ExpectedLine:
 	price_list_rate: str | None = None
 	discount_amount: str = "0"
 	item_tax_template: str | None = None
+	# RTV-134: the line's own tax rates as sent (ERPNext's ``item_tax_rate`` JSON; empty = the VAT row's rate).
+	# Compared as the rate that applies to the VAT row's account. ``None`` = exempt.
+	item_tax_rate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -154,7 +157,18 @@ def _expected_line(item: Mapping[str, object], exempt: frozenset[str], *, vat: b
 		price_list_rate=str(item.get("price_list_rate", item["rate"])),
 		discount_amount=str(item.get("discount_amount") or "0"),
 		item_tax_template=str(item.get("item_tax_template") or "") if vat else None,
+		item_tax_rate=str(item.get("item_tax_rate") or "") if vat else None,
 	)
+
+
+def with_line_tax_rates(expected: ExpectedInvoice, rates: Sequence[object]) -> ExpectedInvoice:
+	"""RTV-134, for a replay: hold each line to its own tax rates (``None`` = not compared). The tax rows and the
+	template name stay exempt: the switch and the template may have changed since the invoice was posted."""
+	lines = tuple(
+		replace(line, item_tax_rate=None if rate is None else str(rate))
+		for line, rate in zip(expected.lines, rates, strict=True)
+	)
+	return replace(expected, lines=lines)
 
 
 def persisted_from_doc(doc) -> PersistedInvoice:
@@ -179,6 +193,7 @@ def _row_values(row) -> dict[str, object]:
 		"discount_amount",
 		"margin_type",
 		"item_tax_template",
+		"item_tax_rate",
 		*_ZERO_FIELDS,
 	)
 	return {field: row.get(field) for field in fields}
@@ -220,7 +235,7 @@ def check_representation(
 	if not full and not legacy_allowed:
 		return f"{PREFIX} document ignore_pricing_rule {persisted.ignore_pricing_rule!r} is not set (RT-377)"
 	reason = _document_mismatch(expected, persisted, full) or _lines_mismatch(
-		expected.lines, persisted.lines, full
+		expected.lines, persisted.lines, full, persisted.taxes
 	)
 	return f"{PREFIX} {reason}" if reason else None
 
@@ -262,12 +277,15 @@ def _taxes_mismatch(
 
 
 def _lines_mismatch(
-	expected: Sequence[ExpectedLine], rows: Sequence[Mapping[str, object]], full: bool
+	expected: Sequence[ExpectedLine],
+	rows: Sequence[Mapping[str, object]],
+	full: bool,
+	taxes: tuple[tuple[str, str, str, bool], ...],
 ) -> str | None:
 	if len(rows) != len(expected):
 		return f"ERPNext holds {len(rows)} item row(s); Retail Tower sent {len(expected)} line(s)"
 	for pos, (line, row) in enumerate(zip(expected, rows, strict=True), start=1):
-		reason = _line_mismatch(line, row, full)
+		reason = _line_mismatch(line, row, full) or _line_rate_mismatch(line, row, taxes)
 		if reason:
 			return f"line {pos} {reason}"
 	return None
@@ -294,6 +312,18 @@ def _item_tax_mismatch(line: ExpectedLine, row: Mapping[str, object]) -> str | N
 	if line.item_tax_template is None or held == line.item_tax_template:
 		return None
 	return f"item_tax_template {held!r} is not the sent {line.item_tax_template!r} (it can change the line's VAT)"
+
+
+def _line_rate_mismatch(
+	line: ExpectedLine, row: Mapping[str, object], taxes: tuple[tuple[str, str, str, bool], ...]
+) -> str | None:
+	"""RTV-134: the VAT rate ERPNext applies to the line is not the one its category (or original) has."""
+	if line.item_tax_rate is None or len(taxes) != 1:
+		return None  # no VAT row: nothing applies to the line
+	_, account, row_rate, _ = taxes[0]
+	want = effective_rate(line.item_tax_rate, account, row_rate)
+	held = effective_rate(row.get("item_tax_rate"), account, row_rate)
+	return None if held == want else f"VAT rate {held} is not the sent {want}"
 
 
 def _text_mismatch(field: str, want: str | None, row: Mapping[str, object]) -> str | None:

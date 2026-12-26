@@ -266,6 +266,9 @@ class TestJobTimeLimitOnBench(unittest.TestCase):
 		try:
 			yield
 		finally:
+			# A limit inside Frappe's hook runner, between its ``try`` and its ``+= 1``, leaves this counter at -1, and
+			# every later full rollback on the connection is then skipped. A real job's connection ends with the job.
+			frappe.db._disable_transaction_control = 0
 			frappe.db.rollback(save_point=BASE)
 			frappe.db.savepoint(SAVED)
 

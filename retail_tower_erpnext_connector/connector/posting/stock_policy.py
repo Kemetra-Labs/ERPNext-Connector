@@ -107,6 +107,7 @@ def link_void_to_original(
 	rows = _rows_in_line_order(lines, original_items)
 	for pos, (line, row) in enumerate(zip(lines, rows, strict=True), start=1):
 		_link_line(pos, line, row)
+		_mirror_line_tax(out, line, row)
 	out["update_stock"] = 1 if int(original_update_stock or 0) else 0
 	out["disable_rounded_total"] = 1 if int(original_disable_rounded_total or 0) else 0
 	_mirror_settlement(out, original_is_pos=original_is_pos, original_payments=original_payments)
@@ -213,6 +214,7 @@ def link_return_to_original(
 	for pos, line in enumerate(out.get("items") or [], start=1):
 		if is_give_back_ref(line.get("rt_line_ref")):
 			_check_give_back_row(pos, line, returned_refs)
+			_mirror_line_tax(out, line, _row_for_line_ref(pos, _returned_line_of(line), original_items))
 			continue
 		row = _row_for_line_ref(pos, line, original_items)
 		_check_return_row(pos, line, row)
@@ -220,10 +222,39 @@ def link_return_to_original(
 		for field in ("warehouse", "uom", "conversion_factor"):
 			if row.get(field):
 				line[field] = row[field]
+		_mirror_line_tax(out, line, row)
 	out["update_stock"] = 1 if int(original_update_stock or 0) else 0
 	if original_customer:
 		out["customer"] = original_customer
 	return out
+
+
+def _mirror_line_tax(doc: Mapping[str, object], line: dict, row: Mapping[str, object]) -> None:
+	"""RTV-134: with VAT on the credit note, the line takes the ORIGINAL row's Item Tax Template, or an empty text
+	when it had none, so ERPNext never fills it from an Item that got its own tax since the sale. The original's
+	``item_tax_rate`` goes with it, so the saved credit note is held to the rate the sale was posted at."""
+	if doc.get("taxes"):
+		line["item_tax_template"] = row.get("item_tax_template") or ""
+		line["item_tax_rate"] = row.get("item_tax_rate") or "{}"
+
+
+def _returned_line_of(give_back: Mapping[str, object]) -> dict:
+	"""The reference of the sale line a give-back row belongs to."""
+	return {"rt_line_ref": str(give_back["rt_line_ref"])[: -len(GIVE_BACK_REF_SUFFIX)]}
+
+
+def original_line_taxes(
+	lines: Sequence[Mapping[str, object]], original_items: Sequence[Mapping[str, object]], *, by_ref: bool
+) -> list[object]:
+	"""The original row's ``item_tax_rate`` for each credit-note line (a replay's check, RTV-134): by
+	``rt_line_ref`` for a return, by position for a void. Fails closed like the link functions."""
+	if not by_ref:
+		return [row.get("item_tax_rate") or "{}" for row in _rows_in_line_order(lines, original_items)]
+	refs = [_returned_line_of(line) if is_give_back_ref(line.get("rt_line_ref")) else line for line in lines]
+	return [
+		_row_for_line_ref(pos, ref, original_items).get("item_tax_rate") or "{}"
+		for pos, ref in enumerate(refs, start=1)
+	]
 
 
 def mirror_company(doc: Mapping[str, object], original_company: str | None) -> dict:

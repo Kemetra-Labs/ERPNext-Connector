@@ -15,9 +15,12 @@ The step holds, for the site's single Company:
 * the **Sales Taxes and Charges Template** ``RT VAT 14% included``: one row, ``On Net Total``, rate 14,
   ``included_in_print_rate`` 1, on that account. The template's ``disabled`` flag IS the switch: an
   enabled template means the tenant is VAT-registered and the posting builders add its row;
-* the zero-rate **Item Tax Template** ``RT VAT exempt`` on the same account, for the exempt or
-  zero-rated items the accountant names later (RT-1685 section 7). Nothing uses it yet: do NOT assign it to
-  an Item or Item Group, because the compatibility check then pauses posting while VAT is on (RTV-106);
+* (version 3, RTV-134) two **Item Tax Templates** on the same account, for the sale lines whose product is not
+  taxed at 14%: ``RT VAT zero rated`` (rate 0) and ``RT VAT exempt`` (ERPNext's "Not Applicable"). The Connector
+  puts them on the line itself: do NOT assign them to an Item or Item Group, because the compatibility check then
+  pauses posting while VAT is on (RTV-106). One that a document already names is never rewritten, because a
+  return reads its rate again: :func:`line_template_faults` reports it, the switch cannot be turned on over it,
+  and turning the switch off never waits for it;
 * (version 2, RT-1692) an **Input VAT 14%** ledger account (``account_type`` Tax, rate 14) under the same
   *Duties and Taxes* group, and the **Purchase Taxes and Charges Template** ``RT VAT 14% purchase``: one
   row, ``On Net Total``, rate 14, **not** included in the print rate (a supplier's cost is net of VAT),
@@ -35,12 +38,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-VERSION = 2
+VERSION = 3
 RATE = "14"
 ACCOUNT_NAME = "Output VAT 14%"
 PARENT_ACCOUNT_NAME = "Duties and Taxes"
 SALES_TEMPLATE_TITLE = "RT VAT 14% included"
 EXEMPT_TEMPLATE_TITLE = "RT VAT exempt"
+ZERO_TEMPLATE_TITLE = "RT VAT zero rated"
+NOT_APPLICABLE = "N/A"  # ERPNext's own mark for a tax that does not apply to the line
 INPUT_ACCOUNT_NAME = "Input VAT 14%"
 PURCHASE_TEMPLATE_TITLE = "RT VAT 14% purchase"
 ROW_DESCRIPTION = "VAT 14%"
@@ -69,7 +74,11 @@ class Observed:
 	sales_rows: tuple[TaxRow, ...] = ()
 	sales_template_disabled: bool = True
 	exempt_template: str | None = None
-	exempt_rows: tuple[tuple[str, str], ...] = ()  # (tax_type, tax_rate)
+	exempt_rows: tuple[tuple[str, str], ...] = ()  # (tax_type, tax_rate or NOT_APPLICABLE)
+	exempt_used: bool = False  # another document names it: it must not be rewritten
+	zero_template: str | None = None
+	zero_rows: tuple[tuple[str, str], ...] = ()
+	zero_used: bool = False
 	# Version 2 (RT-1692): the purchase side. A purchase row is always ``Add`` to ``Total`` (read and
 	# checked by site_ops, which reports any other as a drifted row).
 	input_account: str | None = None
@@ -112,6 +121,10 @@ def wanted_purchase_rows(input_account: str) -> tuple[TaxRow, ...]:
 
 
 def wanted_exempt_rows(account: str) -> tuple[tuple[str, str], ...]:
+	return ((account, NOT_APPLICABLE),)
+
+
+def wanted_zero_rows(account: str) -> tuple[tuple[str, str], ...]:
 	return ((account, "0"),)
 
 
@@ -134,6 +147,52 @@ def _piece(name: str | None, ok: bool, kind: str, title: str) -> list[Action]:
 	return [] if ok else [Action(f"set_{kind}", name)]
 
 
+# The actions on the two Item Tax Templates: they never stop the switch from being turned off.
+LINE_TEMPLATE_KINDS = frozenset(
+	{"create_exempt_template", "set_exempt_rows", "create_zero_template", "set_zero_rows"}
+)
+
+
+def _line_templates(o: Observed) -> tuple[tuple[str, str, str | None, bool, bool], ...]:
+	"""``(kind, title, name, right, used)`` of each Item Tax Template."""
+	account = o.account
+	return (
+		(
+			"exempt",
+			EXEMPT_TEMPLATE_TITLE,
+			o.exempt_template,
+			account is not None and o.exempt_rows == wanted_exempt_rows(account),
+			o.exempt_used,
+		),
+		(
+			"zero",
+			ZERO_TEMPLATE_TITLE,
+			o.zero_template,
+			account is not None and o.zero_rows == wanted_zero_rows(account),
+			o.zero_used,
+		),
+	)
+
+
+def line_template_faults(o: Observed) -> list[str]:
+	"""The Item Tax Templates that are wrong and in use, so no code may repair them (RTV-134)."""
+	return [
+		f"in_use:{name}"
+		for _, _, name, right, used in _line_templates(o)
+		if name is not None and not right and used
+	]
+
+
+def _plan_line_templates(o: Observed) -> list[Action]:
+	out = []
+	for kind, title, name, right, used in _line_templates(o):
+		if name is None:
+			out.append(Action(f"create_{kind}_template", title))
+		elif not right and not used:
+			out.append(Action(f"set_{kind}_rows", name))
+	return out
+
+
 def plan(o: Observed, registered: bool | None = None) -> list[Action]:
 	"""The changes that bring the site to this version, in apply order. Empty when nothing is missing.
 
@@ -146,10 +205,7 @@ def plan(o: Observed, registered: bool | None = None) -> list[Action]:
 		out.append(Action("create_sales_template", SALES_TEMPLATE_TITLE))
 	elif o.account is None or o.sales_rows != wanted_sales_rows(o.account):
 		out.append(Action("set_sales_rows", o.sales_template))
-	if o.exempt_template is None:
-		out.append(Action("create_exempt_template", EXEMPT_TEMPLATE_TITLE))
-	elif o.account is None or o.exempt_rows != wanted_exempt_rows(o.account):
-		out.append(Action("set_exempt_rows", o.exempt_template))
+	out += _plan_line_templates(o)
 	out += _piece(o.input_account, o.input_account_is_tax, "input_account", INPUT_ACCOUNT_NAME)
 	purchase_ok = o.input_account is not None and o.purchase_rows == wanted_purchase_rows(o.input_account)
 	if o.purchase_template is None:
@@ -245,4 +301,6 @@ def site_holds(block: dict | None, revision_id: str | None) -> bool:
 		return False
 	raw = block.get("recorded")
 	recorded = None if raw is None else Recorded(raw["revisionId"], bool(raw["registered"]))
+	if recorded is not None and recorded.registered and block.get("lineTemplates"):
+		return False  # RTV-134: only VAT that is on needs the Item Tax Templates
 	return holds(recorded, bool(block.get("registered")), revision_id)

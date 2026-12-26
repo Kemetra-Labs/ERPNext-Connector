@@ -19,6 +19,7 @@ import dataclasses
 import pytest
 
 from retail_tower_erpnext_connector.connector.posting import builder as b
+from retail_tower_erpnext_connector.connector.posting import contracts as c
 from retail_tower_erpnext_connector.connector.posting import representation_check as rc
 from retail_tower_erpnext_connector.connector.posting import vat_policy as v
 
@@ -222,3 +223,177 @@ class TestRepresentation:
 def _with_item_tax(payload, template, taxes=(ROW,)):
 	items = [{**item, "item_tax_template": template} for item in payload["items"]]
 	return _persisted({**payload, "items": items}, list(taxes))
+
+
+# --- RTV-134: a line's own VAT category --------------------------------------------------------------
+
+TEMPLATES = {"zero_rated": "RT VAT zero rated - RT", "exempt": "RT VAT exempt - RT"}
+
+
+def _sale_of(*treatments, kind="sale_post"):
+	"""One 200.00 line for each category."""
+	work_item = tb._work_item()
+	line = work_item.sale.lines[0]
+	lines = tuple(
+		dataclasses.replace(line, vat_treatment=t, line_name=f"Item {n}") for n, t in enumerate(treatments, 1)
+	)
+	return dataclasses.replace(work_item, kind=kind, sale=dataclasses.replace(work_item.sale, lines=lines))
+
+
+def _build(work_item, **kw):
+	return b.build_sales_invoice(
+		work_item, uom_for=tb._uom, warehouse_for=tb._warehouse, customer_for=tb._customer, **kw
+	)
+
+
+class TestLineTreatment:
+	def test_each_line_names_the_template_of_its_category(self):
+		doc = _build(_sale_of("standard", "zero_rated", "exempt"), vat=VAT, vat_templates=TEMPLATES)
+		assert [i["item_tax_template"] for i in doc["items"]] == ["", *TEMPLATES.values()]
+		assert [i["item_tax_rate"] for i in doc["items"]] == [
+			"{}",
+			'{"Output VAT 14% - RT": "0"}',
+			'{"Output VAT 14% - RT": "N/A"}',
+		]
+		assert doc["taxes"] == [ROW]
+
+	def test_vat_off_ignores_every_category(self):
+		plain = _build(_sale_of(None, None, None))
+		assert _build(_sale_of("exempt", "other", "unclassified")) == plain
+
+	def test_a_line_without_the_field_posts_as_before(self):
+		(item,) = _build(_sale_of(None), vat=VAT, vat_templates=TEMPLATES)["items"]
+		assert "item_tax_template" not in item and "item_tax_rate" not in item
+
+	def test_lines_that_cannot_be_posted_are_refused_by_name(self):
+		with pytest.raises(v.LineTreatmentNotPostable) as caught:
+			_build(_sale_of("standard", "other", "unclassified"), vat=VAT, vat_templates=TEMPLATES)
+		text = str(caught.value)
+		assert "'Item 2' (other rate)" in text and "'Item 3' (not decided)" in text and "Item 1" not in text
+
+	def test_a_long_refusal_names_five_lines_and_counts_the_rest(self):
+		with pytest.raises(v.LineTreatmentNotPostable, match=r"on 7 line.*and 2 more"):
+			_build(_sale_of(*["other"] * 7), vat=VAT)
+
+	def test_a_missing_template_is_never_posted_at_another_rate(self):
+		with pytest.raises(v.LineTemplateMissing, match="RT VAT exempt"):
+			_build(_sale_of("exempt"), vat=VAT, vat_templates={"zero_rated": "x"})
+
+	def test_the_titles_are_the_provisioners(self):
+		from retail_tower_erpnext_connector.provisioner import vat as site
+
+		assert v.ITEM_TEMPLATE_TITLES == {
+			"zero_rated": site.ZERO_TEMPLATE_TITLE,
+			"exempt": site.EXEMPT_TEMPLATE_TITLE,
+		}
+
+
+class TestTemplateMatch:
+	@pytest.mark.parametrize(
+		("treatment", "row", "right"),
+		[
+			("zero_rated", {"tax_type": "A", "tax_rate": 0.0, "not_applicable": 0}, True),
+			("zero_rated", {"tax_type": "A", "tax_rate": 0.0, "not_applicable": 1}, False),
+			("zero_rated", {"tax_type": "A", "tax_rate": 5.0, "not_applicable": 0}, False),
+			("zero_rated", {"tax_type": "B", "tax_rate": 0.0, "not_applicable": 0}, False),
+			("exempt", {"tax_type": "A", "tax_rate": 0.0, "not_applicable": 1}, True),
+			("exempt", {"tax_type": "A", "tax_rate": 0.0, "not_applicable": 0}, False),
+		],
+	)
+	def test_exactly_the_one_row(self, treatment, row, right):
+		assert v.item_template_matches(treatment, "A", [row]) is right
+		assert v.item_template_matches(treatment, "A", [row, row]) is False
+		assert v.item_template_matches(treatment, "A", []) is False
+
+
+class TestHold:
+	def _hold(self, *treatments, required=False, templates=TEMPLATES, kind="sale_post"):
+		return v.hold_reason([_sale_of(*treatments, kind=kind)], required=required, templates=templates)
+
+	def test_a_marked_site_holds_a_line_without_the_field(self):
+		assert "without a VAT category" in self._hold("standard", None, required=True)
+		assert self._hold("standard", None) is None
+
+	def test_a_needed_template_that_is_not_right_holds(self):
+		assert "RT VAT exempt" in self._hold("exempt", templates={})
+		assert self._hold("exempt") is None
+
+	def test_undecided_and_other_rates_do_not_hold_the_page(self):
+		assert self._hold("other", "unclassified", required=True, templates={}) is None
+
+	def test_a_reversal_never_holds(self):
+		assert self._hold(None, "exempt", required=True, templates={}, kind="reversal") is None
+
+
+def _held_with(payload, *rates):
+	items = [{**i, "item_tax_rate": r} for i, r in zip(payload["items"], rates, strict=True)]
+	doc = {**payload, "items": items, "ignore_pricing_rule": 1, "grand_total": f"{200 * len(items)}.00"}
+	return rc.persisted_from_doc(doc)
+
+
+class TestEffectiveRate:
+	STANDARD, ZERO, EXEMPT = (f'{{"Output VAT 14% - RT": {r}}}' for r in ("14.0", "0.0", '"N/A"'))
+
+	def _expected(self):
+		doc = _build(_sale_of("standard", "zero_rated", "exempt"), vat=VAT, vat_templates=TEMPLATES)
+		payload = {**doc, "company": "RT"}
+		return payload, rc.expected_from_payload(payload)
+
+	def test_the_rates_erpnext_writes_are_accepted(self):
+		payload, expected = self._expected()
+		held = _held_with(payload, self.STANDARD, self.ZERO, self.EXEMPT)
+		assert rc.check_representation(expected, held) is None
+
+	@pytest.mark.parametrize(
+		("rates", "line"),
+		[
+			(("ZERO", "ZERO", "EXEMPT"), 1),
+			(("STANDARD", "STANDARD", "EXEMPT"), 2),
+			(("STANDARD", "ZERO", "ZERO"), 3),
+		],
+	)
+	def test_another_rate_on_a_line_is_a_mismatch(self, rates, line):
+		payload, expected = self._expected()
+		reason = rc.check_representation(expected, _held_with(payload, *(getattr(self, r) for r in rates)))
+		assert reason.startswith(f"representation: line {line} VAT rate")
+
+	def test_a_replay_compares_the_rate_and_not_the_template(self):
+		payload, _ = self._expected()
+		expected = rc.with_line_tax_rates(
+			rc.expected_from_payload(payload, exempt=frozenset({"taxes"})),
+			[v.line_tax_rates(t, VAT.account) for t in ("standard", "zero_rated", "unclassified")],
+		)
+		renamed = {**payload, "items": [{**i, "item_tax_template": "Other"} for i in payload["items"]]}
+		assert rc.check_representation(expected, _held_with(renamed, None, self.ZERO, self.STANDARD)) is None
+		reason = rc.check_representation(expected, _held_with(renamed, None, self.STANDARD, None))
+		assert "line 2 VAT rate 14 is not the sent 0" in reason
+
+	def test_an_unreadable_rate_is_never_equal(self):
+		assert v.effective_rate("[1]", "A", "14") != "14"
+		assert v.effective_rate("{", "A", "14") != "14"
+
+
+class TestWire:
+	@staticmethod
+	def _line(**extra):
+		wire = {
+			"lineName": "Item A",
+			"unitPrice": "1.00",
+			"currencyCode": "EGP",
+			"quantity": "1",
+			"lineAmount": "1.00",
+			"unit": "each",
+			"erpnextItemRef": {"doctype": "Item", "name": "A"},
+			**extra,
+		}
+		return c.SaleLine.from_wire(wire).vat_treatment
+
+	def test_every_category_of_the_feed_is_read(self):
+		assert self._line() is None and self._line(vatTreatment=None) is None
+		for name in ("standard", "zero_rated", "exempt", "other", "unclassified"):
+			assert self._line(vatTreatment=name) == name
+
+	@pytest.mark.parametrize("value", ["reduced", "", 14, ["exempt"]])
+	def test_an_unknown_category_is_refused(self, value):
+		with pytest.raises(ValueError, match="vatTreatment"):
+			self._line(vatTreatment=value)

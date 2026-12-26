@@ -798,7 +798,7 @@ def queue_depth() -> dict:
 # --- RT-1688 (W10 I-9a): VAT 14% ------------------------------------------------------------------
 
 _SALES_TEMPLATE = "Sales Taxes and Charges Template"
-_EXEMPT_TEMPLATE = "Item Tax Template"
+_ITEM_TEMPLATE = "Item Tax Template"
 _PURCHASE_TEMPLATE = "Purchase Taxes and Charges Template"
 
 
@@ -874,6 +874,41 @@ def _tax_group(company: str, holding: str | None) -> str | None:
 	return groups[0] if len(groups) == 1 else None  # several: which one is the accountant's call
 
 
+def _observe_item_template(company: str, title: str, wanted: tuple) -> tuple[str | None, tuple, bool]:
+	"""``(name, rows, used)`` of one Item Tax Template. A disabled one reads as drift, like a wrong row.
+	``used`` is only looked up for a template that is wrong: it reads every table that can name one."""
+	import frappe
+
+	found = frappe.db.get_value(
+		_ITEM_TEMPLATE, {"company": company, "title": title}, ["name", "disabled"], as_dict=True
+	)
+	if not found:
+		return None, (), False
+	rows = tuple(
+		(r.tax_type, vat.NOT_APPLICABLE if r.not_applicable else vat.normalise_rate(r.tax_rate))
+		for r in frappe.get_all(
+			"Item Tax Template Detail",
+			filters={"parent": found.name, "parenttype": _ITEM_TEMPLATE},
+			fields=["tax_type", "tax_rate", "not_applicable"],
+			order_by="idx asc",
+		)
+	)
+	if found.disabled:
+		rows = (*rows, ("drift:disabled", ""))
+	return found.name, rows, rows != wanted and _item_template_used(found.name)
+
+
+def _item_template_used(name: str) -> bool:
+	"""Any document, a draft or a cancelled one too, names the template (every Link field that can)."""
+	import frappe
+	from frappe.model.rename_doc import get_link_fields
+
+	return any(
+		not field["issingle"] and frappe.db.exists(field["parent"], {field["fieldname"]: name})
+		for field in get_link_fields(_ITEM_TEMPLATE)
+	)
+
+
 def observe_vat(company: str) -> vat.Observed:
 	"""Read what the site holds of the VAT step (no writes)."""
 	import frappe
@@ -906,20 +941,13 @@ def observe_vat(company: str) -> vat.Observed:
 				order_by="idx asc",
 			)
 		)
-	exempt = frappe.db.get_value(
-		_EXEMPT_TEMPLATE, {"company": company, "title": vat.EXEMPT_TEMPLATE_TITLE}, "name"
+	account_name = account.name if account else ""
+	exempt, exempt_rows, exempt_used = _observe_item_template(
+		company, vat.EXEMPT_TEMPLATE_TITLE, vat.wanted_exempt_rows(account_name)
 	)
-	exempt_rows = ()
-	if exempt:
-		exempt_rows = tuple(
-			(r.tax_type, vat.normalise_rate(r.tax_rate))
-			for r in frappe.get_all(
-				"Item Tax Template Detail",
-				filters={"parent": exempt, "parenttype": _EXEMPT_TEMPLATE},
-				fields=["tax_type", "tax_rate"],
-				order_by="idx asc",
-			)
-		)
+	zero, zero_rows, zero_used = _observe_item_template(
+		company, vat.ZERO_TEMPLATE_TITLE, vat.wanted_zero_rows(account_name)
+	)
 	return vat.Observed(
 		company=company,
 		parent_account=parent,
@@ -931,6 +959,10 @@ def observe_vat(company: str) -> vat.Observed:
 		sales_template_disabled=bool(sales.disabled) if sales else True,
 		exempt_template=exempt,
 		exempt_rows=exempt_rows,
+		exempt_used=exempt_used,
+		zero_template=zero,
+		zero_rows=zero_rows,
+		zero_used=zero_used,
 		input_account=input_account.name if input_account else None,
 		input_account_parent=input_account.parent_account if input_account else None,
 		input_account_is_tax=_is_vat_tax_account(input_account),
@@ -941,14 +973,18 @@ def observe_vat(company: str) -> vat.Observed:
 
 def _vat_state(company: str) -> dict:
 	o = observe_vat(company)
+	line_templates = vat.line_template_faults(o)
 	try:
-		pending = [str(a) for a in vat.plan(o)]
+		actions = vat.plan(o)
+		pending = [str(a) for a in actions if a.kind not in vat.LINE_TEMPLATE_KINDS]
+		line_templates += [str(a) for a in actions if a.kind in vat.LINE_TEMPLATE_KINDS]
 	except vat.VatPlanError as exc:
 		pending = [f"blocked:{exc}"]
 	recorded = _vat_recorded()
 	return {
 		"version": vat.VERSION,
 		"pending": pending,
+		"lineTemplates": line_templates,  # RTV-134: missing, or wrong and in use; only VAT that is on needs them
 		"registered": o.sales_template is not None and not o.sales_template_disabled,
 		# RT-1694: the revision the site holds and the value it chose (None: no fenced write yet).
 		"recorded": None
@@ -993,14 +1029,24 @@ def ensure_vat(args: dict) -> dict:
 	except ValueError as exc:
 		raise OpError("permanently_rejected", str(exc)) from exc
 	company = _one_company(args)
+	observed = observe_vat(company)
+	faults = vat.line_template_faults(observed)
+	if registered and faults:
+		raise OpError(
+			"conflict", f"Item Tax Template is wrong and already used, a person must decide: {faults}"
+		)
 	try:
-		actions = vat.plan(observe_vat(company), None if fenced else registered)
+		actions = vat.plan(observed, None if fenced else registered)
 	except vat.VatPlanError as exc:
 		raise OpError("conflict", str(exc)) from exc
+	applied = list(faults)
 	for action in actions:
 		# Re-read before each action: a create earlier in the list names the account the rows use.
-		_VAT_APPLY[action.kind](company, observe_vat(company))
-	applied = [str(a) for a in actions]
+		if registered or action.kind not in vat.LINE_TEMPLATE_KINDS:
+			_VAT_APPLY[action.kind](company, observe_vat(company))
+			applied.append(str(action))
+		else:
+			applied.append(_vat_try_line_template(company, action))
 	if fenced:
 		applied += _vat_fenced_switch(company, registered, revision_id)
 	_commit()
@@ -1011,6 +1057,20 @@ def ensure_vat(args: dict) -> dict:
 		"registered": registered,
 		"applied": applied,
 	}
+
+
+def _vat_try_line_template(company: str, action: vat.Action) -> str:
+	"""RTV-134: with VAT going (or staying) off a template that cannot be written is reported, not fatal."""
+	import frappe
+
+	frappe.db.savepoint("rt_vat_line_template")
+	try:
+		_VAT_APPLY[action.kind](company, observe_vat(company))
+	# NameError: a template whose title was edited still holds the name (DuplicateEntryError is not a ValidationError).
+	except (frappe.ValidationError, frappe.NameError) as exc:
+		frappe.db.rollback(save_point="rt_vat_line_template")
+		return f"failed:{action}:{type(exc).__name__}"
+	return str(action)
 
 
 def _vat_fenced_switch(company: str, registered: bool, revision_id: str | None) -> list[str]:
@@ -1098,28 +1158,31 @@ def _vat_set_sales_rows(company: str, o: vat.Observed) -> None:
 	doc.save(ignore_permissions=True)
 
 
-def _vat_exempt_rows(o: vat.Observed) -> list[dict]:
-	return [{"tax_type": t, "tax_rate": r} for t, r in vat.wanted_exempt_rows(o.account)]
+def _vat_item_rows(rows: tuple[tuple[str, str], ...]) -> list[dict]:
+	return [
+		{
+			"tax_type": account,
+			"tax_rate": "0" if rate == vat.NOT_APPLICABLE else rate,
+			"not_applicable": int(rate == vat.NOT_APPLICABLE),
+		}
+		for account, rate in rows
+	]
 
 
-def _vat_create_exempt_template(company: str, o: vat.Observed) -> None:
+def _vat_create_item_template(company: str, title: str, rows: tuple[tuple[str, str], ...]) -> None:
 	import frappe
 
 	frappe.get_doc(
-		{
-			"doctype": _EXEMPT_TEMPLATE,
-			"title": vat.EXEMPT_TEMPLATE_TITLE,
-			"company": company,
-			"taxes": _vat_exempt_rows(o),
-		}
+		{"doctype": _ITEM_TEMPLATE, "title": title, "company": company, "taxes": _vat_item_rows(rows)}
 	).insert(ignore_permissions=True)
 
 
-def _vat_set_exempt_rows(company: str, o: vat.Observed) -> None:
+def _vat_set_item_rows(name: str, rows: tuple[tuple[str, str], ...]) -> None:
 	import frappe
 
-	doc = frappe.get_doc(_EXEMPT_TEMPLATE, o.exempt_template)
-	doc.set("taxes", _vat_exempt_rows(o))
+	doc = frappe.get_doc(_ITEM_TEMPLATE, name)
+	doc.disabled = 0
+	doc.set("taxes", _vat_item_rows(rows))
 	doc.save(ignore_permissions=True)
 
 
@@ -1173,8 +1236,14 @@ _VAT_APPLY = {
 	"set_account": _vat_set_account,
 	"create_sales_template": _vat_create_sales_template,
 	"set_sales_rows": _vat_set_sales_rows,
-	"create_exempt_template": _vat_create_exempt_template,
-	"set_exempt_rows": _vat_set_exempt_rows,
+	"create_exempt_template": lambda c, o: _vat_create_item_template(
+		c, vat.EXEMPT_TEMPLATE_TITLE, vat.wanted_exempt_rows(o.account)
+	),
+	"set_exempt_rows": lambda c, o: _vat_set_item_rows(o.exempt_template, vat.wanted_exempt_rows(o.account)),
+	"create_zero_template": lambda c, o: _vat_create_item_template(
+		c, vat.ZERO_TEMPLATE_TITLE, vat.wanted_zero_rows(o.account)
+	),
+	"set_zero_rows": lambda c, o: _vat_set_item_rows(o.zero_template, vat.wanted_zero_rows(o.account)),
 	"create_input_account": lambda c, o: _vat_create_account(c, o, vat.INPUT_ACCOUNT_NAME),
 	"set_input_account": lambda c, o: _vat_set_account(c, o, o.input_account),
 	"create_purchase_template": _vat_create_purchase_template,

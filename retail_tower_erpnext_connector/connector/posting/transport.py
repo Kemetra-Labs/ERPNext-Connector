@@ -129,6 +129,8 @@ class PostingFeedClient:
 		self._correlation_id = correlation_id
 		# RTV-140: asked before each answer is sent; it raises to keep the answer back.
 		self.before_ack: Callable[[OutcomeAckRequest], None] | None = None
+		# RTV-134: shown the valid items of each page before any is posted; it raises to hold the page back.
+		self.before_page: Callable[[tuple[PostingWorkItem, ...]], None] | None = None
 
 	def _headers(self, extra: dict | None = None) -> dict:
 		headers = {CORRELATION_HEADER: self._correlation_id}
@@ -200,6 +202,8 @@ class PostingFeedClient:
 		cursor = raw.get("cursor")
 		if not cursor:
 			raise ValueError("posting feed page missing required non-empty cursor (012)")
+		if self.before_page is not None:
+			self.before_page(tuple(items))
 		return RawFeedPage(
 			items=tuple(items),
 			invalid=tuple(invalid),

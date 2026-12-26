@@ -83,6 +83,7 @@ APPROVED_SETTINGS_FIELDS = frozenset(
 		"bin_view_feed_cursor",
 		"bin_view_retry_state",
 		"posting_waiting_items",
+		"vat_line_treatment_required",  # RTV-134: the per-site mark "line treatment required", off by default
 	}
 )
 
@@ -215,7 +216,7 @@ class TestConnectorSettingsSingleton(unittest.TestCase):
 
 	def test_connector_settings_has_only_approved_fields(self):
 		"""Every functional Connector Settings field is one a spec approved (006, RT-321, RT-379, RT-883,
-		RT-1362)."""
+		RT-1362, RTV-134)."""
 		meta = frappe.get_meta(SETTINGS_DOCTYPE)
 		functional = {
 			f.fieldname

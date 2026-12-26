@@ -61,6 +61,7 @@ from .representation_check import (
 	expected_from_payload,
 	persisted_from_doc,
 	replay_exemptions,
+	with_line_tax_rates,
 )
 from .resolution_check import InvoiceLine, InvoiceSnapshot, check_existing, check_replayed_representation
 from .return_builder import (
@@ -81,6 +82,7 @@ from .stock_policy import (
 	link_return_to_original,
 	link_void_to_original,
 	mirror_company,
+	original_line_taxes,
 	tracking_item_codes,
 )
 from .tender import (
@@ -106,9 +108,16 @@ from .uom import (
 	UomMap,
 )
 from .vat_policy import (
+	ITEM_TEMPLATE_TITLES,
 	SITE_TEMPLATE_TITLE,
+	LineTemplateMissing,
+	LineTreatmentNotPostable,
+	PageHeld,
 	UnsupportedTaxRows,
 	VatRow,
+	hold_reason,
+	item_template_matches,
+	line_tax_rates,
 	vat_from_invoice_rows,
 	vat_from_template_rows,
 )
@@ -283,7 +292,11 @@ def _replay_company(work_item: PostingWorkItem) -> str | None:
 	return frappe.db.get_value(_SALES_INVOICE, original, "company") if original else None
 
 
-def _replay_expected(work_item: PostingWorkItem, company: str | None) -> ExpectedInvoice:
+def _replay_expected(
+	work_item: PostingWorkItem,
+	company: str | None,
+	held_taxes: tuple[tuple[str, str, str, bool], ...] = (),
+) -> ExpectedInvoice:
 	"""Rebuild the payload with the pure builders and take its representation (RT-378, B.3).
 
 	No current map is consulted (:class:`_NotCompared`): every field it would feed is exempt. The
@@ -294,6 +307,8 @@ def _replay_expected(work_item: PostingWorkItem, company: str | None) -> Expecte
 	RT-419: a payer-bearing sale keeps its tenders. Its coverage check (Σ tenders + Σ responsibilities =
 	Σ lines) needs them, there are no pre-RT-419 sales of that shape to be unverifiable, and the customer
 	stays compared (:func:`replay_exemptions`): the payer link is the Customer name.
+
+	RTV-134: when the existing invoice carries the VAT row (``held_taxes``), each line is held to its VAT rate.
 	"""
 	if not (work_item.kind == "sale_post" and work_item.sale.responsibilities):
 		work_item = dataclasses.replace(work_item, sale=dataclasses.replace(work_item.sale, tenders=()))
@@ -319,7 +334,26 @@ def _replay_expected(work_item: PostingWorkItem, company: str | None) -> Expecte
 			company=company,
 			payer_customer_for=_NotCompared.payer,
 		)
-	return expected_from_payload(payload, exempt=replay_exemptions(work_item))
+	expected = expected_from_payload(payload, exempt=replay_exemptions(work_item))
+	if len(held_taxes) != 1:
+		return expected
+	return with_line_tax_rates(expected, _replay_line_rates(work_item, payload, account=held_taxes[0][1]))
+
+
+def _replay_line_rates(work_item: PostingWorkItem, payload: dict, *, account: str) -> list[object]:
+	"""What each line of an existing VAT invoice must be taxed at: a sale by its category, a credit note as its
+	original row. ``None`` = not known (an older feed, or an original that cannot be paired), not compared."""
+	if work_item.kind == "sale_post":
+		return [line_tax_rates(line.vat_treatment, account) for line in work_item.sale.lines]
+	unknown: list[object] = [None] * len(payload["items"])
+	kind = work_item.reversal_of.reversal_kind if work_item.reversal_of is not None else None
+	original = _resolve_original_invoice(work_item) if kind in ("void", "return") else None
+	if not original:
+		return unknown
+	try:
+		return original_line_taxes(payload["items"], _original_rows(original), by_ref=kind == "return")
+	except ReturnLineMismatch:
+		return unknown  # posted before the line references existed: checked as it was before
 
 
 class _CannotVerify(Exception):
@@ -360,7 +394,8 @@ def _existing_representation_mismatch(
 		if identity is not None:
 			return identity
 	try:
-		expected = _replay_expected(work_item, company)
+		held = snapshot.representation.taxes if snapshot.representation is not None else ()
+		expected = _replay_expected(work_item, company, held)
 	except Exception as exc:  # incl. RepresentationMismatch for an unknown company
 		raise _CannotVerify(f"expected representation cannot be rebuilt: {exc}") from exc
 	return check_replayed_representation(snapshot, expected)
@@ -620,6 +655,24 @@ _REVERSAL_BUILD_VALIDATION_ERRORS = (
 )
 
 
+def _build_sale_or_recover(key, work_item: PostingWorkItem, *, store: IdempotencyStore, **build):
+	"""RTV-134: :func:`_build_sale_or_reject`, but a line whose VAT category cannot be posted is refused, or
+	offered again when the site is what is wrong, only after the look for an invoice that already exists (a crash
+	before the Posting Log)."""
+	try:
+		return _build_sale_or_reject(work_item, **build)
+	except (LineTreatmentNotPostable, LineTemplateMissing) as exc:
+		return _recover_or_reject_unsupported(
+			work_item,
+			key,
+			exc,
+			client=build["client"],
+			store=store,
+			correlation_id=build["correlation_id"],
+			offer_again=isinstance(exc, LineTemplateMissing),
+		)
+
+
 def post_work_item(
 	work_item: PostingWorkItem,
 	*,
@@ -711,8 +764,10 @@ def post_work_item(
 	# non-conformant amount, and warehouse_for raises UnresolvedWarehouse on a store with no
 	# pre-resolved warehouse (rider R5 — should have DLQ'd in DP2). All are non-retryable;
 	# only a transient read of the site clock acks failed_transient (:func:`_build_or_reject`).
-	built = _build_sale_or_reject(
+	built = _build_sale_or_recover(
+		key,
 		work_item,
+		store=store,
 		client=client,
 		uom_map=uom_map,
 		warehouses=warehouses,
@@ -895,6 +950,8 @@ def _build_sale_or_reject(
 
 	def build() -> tuple[PostingStamp, dict]:
 		stamp = _posting_stamp(work_item, work_item.sale.business_date)
+		vat = _site_vat()  # RT-1688: the tenant's VAT switch, read at build time
+		_assert_categories_given(vat, work_item.sale.lines)
 		doc_payload = build_sales_invoice(
 			work_item,
 			uom_for=uom_map.resolve,
@@ -903,7 +960,8 @@ def _build_sale_or_reject(
 			posting_stamp=stamp,
 			mode_of_payment_for=tenders.resolve,
 			payer_customer_for=_NotCompared.payer,  # existence is read in the submit stage
-			vat=_site_vat(),  # RT-1688: the tenant's VAT switch, read at build time
+			vat=vat,
+			vat_templates=_line_templates(vat, work_item.sale.lines),
 		)
 		return stamp, doc_payload
 
@@ -965,6 +1023,8 @@ def _build_or_reject(
 		return build()
 	except _transient_exceptions() as exc:
 		return _ack_transient(client, work_item, correlation_id, exc)
+	except LineTreatmentNotPostable, LineTemplateMissing:
+		raise  # RTV-134: the sale leg looks for an existing invoice before it answers
 	except (GiveBackItemNotConfigured, VatTemplateInvalid) as exc:
 		# RT-1340 owner decision: a missing or wrong give-back Item is re-offered, not rejected (the
 		# Compatibility Profile warns; Backend-Core's retry budget bounds the wait). RT-1688: so is a sale
@@ -1402,6 +1462,7 @@ def _recover_or_reject_unsupported(
 	client: PostingFeedClient,
 	store: IdempotencyStore,
 	correlation_id: str,
+	offer_again: bool = False,
 ) -> str:
 	"""Reject an unsupported reversal, unless its invoice already exists (RT-71; Codex P1, PR #46).
 
@@ -1412,12 +1473,15 @@ def _recover_or_reject_unsupported(
 	(back-filling the Posting Log), exactly like the duplicate-provenance recovery. Otherwise nothing
 	was posted, and the reversal is rejected as ``validation``.
 
-	RT-434 reuses it for a sale whose feed warehouseRef fails :func:`_assert_frozen_warehouse`.
+	RT-434 reuses it for a sale whose feed warehouseRef fails :func:`_assert_frozen_warehouse`. RTV-134:
+	``offer_again`` acks ``failed_transient`` instead of rejecting when no invoice exists.
 	"""
 	try:
 		existing = _find_posted_invoice(work_item)
 	except _transient_exceptions() as read_exc:  # RT-1312 Phase 2 item 6: never abort the page
 		return _ack_transient(client, work_item, correlation_id, read_exc)
+	if existing is None and offer_again:
+		return _ack_transient(client, work_item, correlation_id, exc)
 	if existing is None:
 		return _reject(client, work_item, correlation_id, FailureKind.VALIDATION, _exception_message(exc))
 	document_ref = existing
@@ -1802,6 +1866,77 @@ def _site_vat() -> VatRow | None:
 	return vat
 
 
+def _line_templates(vat: VatRow | None, lines) -> dict[str, str]:
+	"""RTV-134: ``{VAT category: Item Tax Template}`` for the categories among ``lines`` whose template on the
+	site is enabled and holds exactly its one row on the VAT account. A missing or changed one is left out."""
+	found: dict[str, str] = {}
+	if vat is None:
+		return found
+	company = _site_company()
+	for treatment in sorted({line.vat_treatment for line in lines} & ITEM_TEMPLATE_TITLES.keys()):
+		name = frappe.db.get_value(
+			"Item Tax Template",
+			{"company": company, "title": ITEM_TEMPLATE_TITLES[treatment], "disabled": 0},
+			"name",
+		)
+		if not name:
+			continue
+		rows = frappe.get_all(
+			"Item Tax Template Detail",
+			filters={"parent": name, "parenttype": "Item Tax Template"},
+			fields=["tax_type", "tax_rate", "not_applicable"],
+		)
+		if item_template_matches(treatment, vat.account, rows):
+			found[treatment] = name
+	return found
+
+
+def _category_required() -> bool:
+	settings = frappe.get_doc("Connector Settings")
+	return bool(int(getattr(settings, "vat_line_treatment_required", None) or 0))  # absent until migrated
+
+
+def _assert_categories_given(vat: VatRow | None, lines) -> None:
+	"""RTV-134: :func:`hold_page` asks this for the page, but VAT can be turned on after it. Asked again with the VAT
+	row the invoice gets, so a line without a category is never posted at 14% on a site that requires one."""
+	if vat is not None and any(line.vat_treatment is None for line in lines) and _category_required():
+		raise LineTemplateMissing("a line has no VAT category, and this site requires one")
+
+
+def _has_invoice(work_item: PostingWorkItem) -> bool:
+	from .frappe_store import FrappePostingLogStore
+
+	return bool(
+		FrappePostingLogStore().get_document_ref(key_for(work_item)) or _find_posted_invoice(work_item)
+	)
+
+
+def hold_page(items) -> None:
+	"""RTV-134: raise :class:`PageHeld` when a new sale of the page cannot be taxed as it must be: the site is
+	marked "line treatment required" and a line has no category, or a line's Item Tax Template is not right.
+	Asked before anything of the page is posted or answered. With VAT off, or no sale on the page, never. A sale
+	whose invoice exists already is only answered for, so it holds nothing."""
+	lines = [line for item in items if item.kind == "sale_post" for line in item.sale.lines]
+	if not lines:
+		return
+	required = _category_required()
+	if not required and all(line.vat_treatment is None for line in lines):
+		return
+	try:
+		vat = _site_vat()
+	except VatTemplateInvalid:
+		return  # each sale is offered again by itself, as before
+	if vat is None:
+		return
+	templates = _line_templates(vat, lines)
+	reason = hold_reason(items, required=required, templates=templates)
+	if reason is not None:
+		new = [item for item in items if item.kind == "sale_post" and not _has_invoice(item)]
+		reason = hold_reason(new, required=required, templates=templates)
+	if reason is not None:
+		raise PageHeld(reason)
+
+
 def _original_vat(work_item: PostingWorkItem) -> VatRow | None:
 	"""⏳ BENCH-VALIDATION. RT-1688: the ORIGINAL invoice's VAT treatment (``None`` when it has no tax
 	row, or is not posted yet: the reversal leg then acks ``failed_transient`` before any insert)."""
@@ -1864,6 +1999,20 @@ def _link_to_original(kind: str, doc_payload: dict, original: dict) -> dict:
 	return mirror_company(linked, original["company"])
 
 
+def _original_rows(name: str) -> list[dict]:
+	"""The original invoice's own item rows, in order."""
+	rows = frappe.get_all(
+		"Sales Invoice Item",
+		filters={"parent": name, "parenttype": _SALES_INVOICE},
+		fields=[
+			*("name", "item_code", "qty", "idx", "warehouse", "rt_line_ref", "uom", "conversion_factor"),
+			*("item_tax_template", "item_tax_rate"),
+		],
+		order_by="idx asc",
+	)
+	return [dict(row) for row in rows]
+
+
 def _read_original_invoice(name: str) -> dict:
 	"""Read what a full void mirrors from the original SI (``stock_policy.link_void_to_original``).
 
@@ -1884,12 +2033,6 @@ def _read_original_invoice(name: str) -> dict:
 		)
 		or {}
 	)
-	rows = frappe.get_all(
-		"Sales Invoice Item",
-		filters={"parent": name, "parenttype": _SALES_INVOICE},
-		fields=["name", "item_code", "qty", "idx", "warehouse", "rt_line_ref", "uom", "conversion_factor"],
-		order_by="idx asc",
-	)
 	payments = frappe.get_all(
 		"Sales Invoice Payment",
 		filters={"parent": name, "parenttype": _SALES_INVOICE},
@@ -1902,7 +2045,7 @@ def _read_original_invoice(name: str) -> dict:
 		"is_pos": int(flags.get("is_pos") or 0),
 		"customer": flags.get("customer"),
 		"company": flags.get("company"),  # RT-378: the credit note lands on the original's company
-		"items": [dict(row) for row in rows],
+		"items": _original_rows(name),
 		"payments": [dict(row) for row in payments],
 	}
 

@@ -69,6 +69,9 @@ TENDER_METHODS: frozenset[str] = frozenset({"cash", "card_external", "voucher"})
 # 012 SaleLine.trackingMode enum (RT-450, 1.10.0-draft); null is "no profile determined".
 TRACKING_MODES: frozenset[str] = frozenset({"none", "batch", "serial"})
 
+# RTV-134 (feed 1.26.0-draft): the VAT categories of a sale line (``SaleLine.vatTreatment``).
+VAT_TREATMENTS: frozenset[str] = frozenset({"standard", "zero_rated", "exempt", "other", "unclassified"})
+
 # 012 NonNegativeDecimalAmount and SaleTender.reference patterns (posting-feed.yaml). Python `$` also
 # accepts a trailing "\n" while the contract's ECMA `$` does not, so they end in `\Z` (RT-875, RT-915)
 # and are applied with fullmatch.
@@ -538,6 +541,8 @@ class SaleLine:
 	# the Catalog Tracking Profile mode. Both None when omitted or null (an untracked or older feed).
 	erpnext_batch_ref: str | None = None
 	tracking_mode: str | None = None
+	# RTV-134: the VAT category of the line's product; None when the feed does not carry it.
+	vat_treatment: str | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> SaleLine:
@@ -561,7 +566,20 @@ class SaleLine:
 			line_ref=None if wire.get("lineRef") is None else str(wire["lineRef"]),
 			erpnext_batch_ref=_parse_batch_ref(wire.get("erpnextBatchRef")),
 			tracking_mode=_parse_tracking_mode(wire.get("trackingMode")),
+			vat_treatment=_parse_vat_treatment(wire.get("vatTreatment")),
 		)
+
+
+def _parse_vat_treatment(raw: object) -> str | None:
+	"""``SaleLine.vatTreatment``: absent / null → None; a category this Connector does not know is refused
+	for that item, never posted at the standard rate."""
+	if raw is None:
+		return None
+	if not isinstance(raw, str) or raw not in VAT_TREATMENTS:
+		raise ValueError(
+			f"SaleLine.vatTreatment must be one of {sorted(VAT_TREATMENTS)} or null, got {raw!r}"
+		)
+	return raw
 
 
 def _parse_batch_ref(raw: object, where: str = "SaleLine.erpnextBatchRef") -> str | None:

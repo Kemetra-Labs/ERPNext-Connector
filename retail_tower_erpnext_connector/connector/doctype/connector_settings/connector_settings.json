@@ -26,6 +26,7 @@
   "store_customer_map",
   "tender_mode_map",
   "drawer_cash_accounts",
+  "vat_line_treatment_required",
   "compatibility_section",
   "posting_currency",
   "compatibility_status",
@@ -174,6 +175,13 @@
    "description": "RTV-111: the ERPNext account that takes the other side of each drawer cash fact (cash put in, cash taken out, over or short at close). May stay empty while drawer cash posting is off; a reason without a row is refused, and sales are never affected."
   },
   {
+   "default": "0",
+   "description": "Hold posting while VAT is on and a new sale has a line without a VAT category. Turn it on only after Retail Tower sends the category for every line.",
+   "fieldname": "vat_line_treatment_required",
+   "fieldtype": "Check",
+   "label": "VAT Category Required On Every Sale Line"
+  },
+  {
    "fieldname": "compatibility_section",
    "fieldtype": "Section Break",
    "label": "Compatibility Profile (RT-379)"
@@ -249,7 +257,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-25 00:00:00.000000",
+ "modified": "2026-12-26 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Connector",
  "name": "Connector Settings",

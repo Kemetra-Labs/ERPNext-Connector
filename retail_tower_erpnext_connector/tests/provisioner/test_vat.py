@@ -15,6 +15,7 @@ PARENT = "Duties and Taxes - ETC"
 ACCOUNT = "Output VAT 14% - ETC"
 SALES = "RT VAT 14% included - ETC"
 EXEMPT = "RT VAT exempt - ETC"
+ZERO = "RT VAT zero rated - ETC"
 INPUT = "Input VAT 14% - ETC"
 PURCHASE = "RT VAT 14% purchase - ETC"
 
@@ -31,6 +32,8 @@ def _complete(*, on: bool = False) -> vat.Observed:
 		sales_template_disabled=not on,
 		exempt_template=EXEMPT,
 		exempt_rows=vat.wanted_exempt_rows(ACCOUNT),
+		zero_template=ZERO,
+		zero_rows=vat.wanted_zero_rows(ACCOUNT),
 		input_account=INPUT,
 		input_account_is_tax=True,
 		purchase_template=PURCHASE,
@@ -56,8 +59,9 @@ def test_the_purchase_row_is_14_percent_on_net_total_and_not_included():
 	assert row == vat.TaxRow("On Net Total", INPUT, "14", False)
 
 
-def test_the_exempt_template_is_zero_rate_on_the_same_account():
-	assert vat.wanted_exempt_rows(ACCOUNT) == ((ACCOUNT, "0"),)
+def test_the_line_templates_are_zero_rate_and_not_applicable_on_the_same_account():
+	assert vat.wanted_zero_rows(ACCOUNT) == ((ACCOUNT, "0"),)
+	assert vat.wanted_exempt_rows(ACCOUNT) == ((ACCOUNT, "N/A"),)
 
 
 @pytest.mark.parametrize(
@@ -76,6 +80,7 @@ def test_a_bare_site_gets_every_piece_in_apply_order_and_the_switch_only_when_as
 		"create_account:Output VAT 14%",
 		"create_sales_template:RT VAT 14% included",
 		"create_exempt_template:RT VAT exempt",
+		"create_zero_template:RT VAT zero rated",
 		"create_input_account:Input VAT 14%",
 		"create_purchase_template:RT VAT 14% purchase",
 	]
@@ -124,6 +129,31 @@ def test_any_other_sales_row_set_is_reset(rows):
 def test_a_drifted_exempt_template_is_reset():
 	drifted = replace(_complete(), exempt_rows=((ACCOUNT, "5"),))
 	assert _kinds(vat.plan(drifted)) == [f"set_exempt_rows:{EXEMPT}"]
+
+
+def test_a_version_2_site_gets_the_zero_rated_template_and_its_unused_exempt_one_is_corrected():
+	v2 = replace(_complete(on=True), exempt_rows=((ACCOUNT, "0"),), zero_template=None, zero_rows=())
+	assert _kinds(vat.plan(v2)) == [f"set_exempt_rows:{EXEMPT}", "create_zero_template:RT VAT zero rated"]
+	assert vat.line_template_faults(v2) == []
+
+
+@pytest.mark.parametrize("kind", ["exempt", "zero"])
+def test_a_wrong_line_template_that_is_used_is_reported_and_never_rewritten(kind):
+	wrong = replace(_complete(), **{f"{kind}_rows": ((ACCOUNT, "5"),), f"{kind}_used": True})
+	assert vat.plan(wrong) == []
+	assert vat.line_template_faults(wrong) == [f"in_use:{EXEMPT if kind == 'exempt' else ZERO}"]
+
+
+@pytest.mark.parametrize(("on", "held"), [(True, False), (False, True)])
+def test_only_vat_that_is_on_waits_for_the_line_templates(on, held):
+	block = {
+		"pending": [],
+		"lineTemplates": [f"in_use:{ZERO}"],
+		"registered": on,
+		"recorded": {"revisionId": None, "registered": on},
+	}
+	assert vat.site_holds(block, None) is held
+	assert vat.site_holds({**block, "lineTemplates": []}, None) is True
 
 
 def test_a_version_1_site_gets_only_the_purchase_side():

@@ -38,6 +38,7 @@ from . import worker
 from .frappe_store import FrappePostingLogStore
 from .tick_budget import TickBudget
 from .transport import AckConflict, AckNotFound
+from .vat_policy import PageHeld
 from .waiting_items import AnswerWithheld, WaitingItems, mark_of
 
 _LOGGER = "retail_tower_posting"
@@ -51,6 +52,9 @@ _WAITING_KEY = "rt_posting_waiting_items"
 _WAITING_FIELD = "posting_waiting_items"
 _MARK_KEY = "rt_posting_item_in_work"
 _LONG_OVERDUE = 3600.0
+# RTV-134 — the last reason a page was held for, so that one hold is one entry in the Error Log a day.
+_HELD_KEY = "rt_posting_page_held"
+_HELD_REPORT_SECONDS = 86400
 
 
 def run_posting_poll() -> None:
@@ -123,6 +127,7 @@ def _posting_tick(request_id: str, summary: TickSummary) -> None:
 	waiting = _load_waiting(time_limited=time_limited)
 	turns = _Turns(waiting, post_valid, summary)
 	client.before_ack = turns.before_ack
+	client.before_page = _hold_page
 
 	ack_client = client  # the same 012 client acks invalid items (re-P2b)
 	since: str | None = _load_cursor()
@@ -136,7 +141,13 @@ def _posting_tick(request_id: str, summary: TickSummary) -> None:
 	summary.stop("page_cap")  # replaced below unless the loop runs out of pages
 	while pages < _MAX_PAGES_PER_TICK:
 		page_started_mono = _monotonic()
-		result = worker.process_page(client, ack_client, since=since, post_valid=turns.take)
+		try:
+			result = worker.process_page(client, ack_client, since=since, post_valid=turns.take)
+		except PageHeld as held:
+			# RTV-134: nothing of it was posted or answered and the cursor stays before it: the next run asks again.
+			summary.stop("page_held")
+			_report_held(str(held))
+			break
 		page_seconds = _monotonic() - page_started_mono
 		_record_page(summary, result, page_seconds)
 		# A degraded page is an ALERT, not a retry: every item on it already reached a terminal
@@ -286,6 +297,26 @@ def _report_waiting(ref: str, entry: dict | None) -> None:
 		),
 	)
 	frappe.db.commit()
+
+
+def _hold_page(items) -> None:
+	from .frappe_glue import hold_page  # local import: glue imports frappe-only symbols
+
+	hold_page(items)
+
+
+def _report_held(reason: str) -> None:
+	"""Say why nothing goes on: in the server's log on every run, in ERPNext's Error Log once a day."""
+	detail = scrub(reason)
+	frappe.logger(_LOGGER).error({"event": "posting.page.held", "detail": detail})
+	if frappe.cache().get_value(_HELD_KEY) == detail:
+		return
+	frappe.log_error(
+		title="Retail Tower: posting waits for VAT set-up",
+		message=f"{detail}. Nothing was posted or refused. Posting goes on by itself once this is put right.",
+	)
+	frappe.db.commit()
+	frappe.cache().set_value(_HELD_KEY, detail, expires_in_sec=_HELD_REPORT_SECONDS)
 
 
 def _record_page(summary: TickSummary, result, page_seconds: float) -> None:

@@ -94,6 +94,36 @@ class TestPullPostingsRawIsolation:
 		assert result.cursor == "page-1"
 
 
+class TestPageHook:
+	"""RTV-134: the page is shown to ``before_page`` before anything of it is posted or answered."""
+
+	def _client(self):
+		page = {"items": [_good_item("A"), _bad_item("B")], "cursor": "page-1", "next_page_token": None}
+
+		class FakeTransport:
+			def get(self, path, *, params, headers):
+				return page
+
+		return t.PostingFeedClient(FakeTransport(), correlation_id="r")
+
+	def test_it_sees_the_valid_items(self):
+		client, seen = self._client(), []
+		client.before_page = seen.append
+		client.pull_postings_raw(since=None)
+		assert [[i.external_id for i in items] for items in seen] == [["A"]]
+
+	def test_a_hold_leaves_the_whole_page_alone(self):
+		client, acks, posted = self._client(), RecordingClient(), []
+
+		def _hold(items):
+			raise RuntimeError("held")
+
+		client.before_page = _hold
+		with pytest.raises(RuntimeError, match="held"):
+			w.process_page(client, acks, since=None, post_valid=posted.append)
+		assert posted == [] and acks.acks == []
+
+
 class TestWorkerReP2b:
 	def test_bad_item_acked_rejected_good_items_continue_page_degraded_returns_advancing(self):
 		page = {

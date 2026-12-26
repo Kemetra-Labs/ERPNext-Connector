@@ -55,7 +55,7 @@ Payment Entry here: a paid sale carries its own payments; a tender-unknown one s
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation, localcontext
 
 from .compatibility_profile import ISO_MINOR_UNITS
@@ -65,7 +65,7 @@ from .payer import payer_customer
 from .posting_time import UTC_CLOCK, PostingStamp, apply_stamp, stamp_for
 from .tender import build_payments
 from .uom import assert_money_conformance
-from .vat_policy import VatRow, apply_vat, informational_tax
+from .vat_policy import VatRow, apply_line_treatments, apply_vat, informational_tax
 
 
 class SaleTaxNotPosted(Exception):
@@ -209,6 +209,7 @@ def build_sales_invoice(
 	company: str | None = None,
 	payer_customer_for: Callable[[str], str] | None = None,
 	vat: VatRow | None = None,
+	vat_templates: Mapping[str, str] | None = None,
 ) -> dict:
 	"""Build the ERPNext Sales-Invoice payload for one ``sale_post`` work-item.
 
@@ -233,6 +234,8 @@ def build_sales_invoice(
 	(``reversal_policy`` refuses a reversal of a payer-bearing sale).
 	``vat`` (RT-1688) is the site's included VAT row when the tenant's VAT switch is on (``None`` = off):
 	the invoice then carries that one row and every ``taxAmount`` is informational (``vat_policy``).
+	``vat_templates`` (RTV-134) are the site's right Item Tax Templates by VAT category; they are read for a
+	``sale_post`` with VAT on only. A credit note takes its rows' templates from the original invoice.
 	"""
 	if vat is not None:
 		work_item = informational_tax(work_item)
@@ -323,5 +326,7 @@ def build_sales_invoice(
 	# RT-1688: the included VAT row (switch on); ERPNext backs the net out of the inclusive rates, so
 	# rates, amounts, tenders and the grand total stay what Retail Tower sent.
 	apply_vat(doc, vat)
+	if vat is not None and work_item.kind == "sale_post":
+		apply_line_treatments(items, sale.lines, vat, vat_templates or {})
 	stamp = posting_stamp or stamp_for(sale.occurred_at, sale.business_date, UTC_CLOCK)
 	return apply_stamp(doc, stamp)

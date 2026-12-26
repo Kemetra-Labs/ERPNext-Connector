@@ -11,8 +11,12 @@ read-back, the Posting Log). It proves:
   with ERPNext's net + VAT = that total and the VAT credited to *Output VAT 14%* in a balanced GL;
 * a partial return of that sale carries the VAT row: the credit note equals the refund and reverses
   its share of the VAT, also after the switch is turned off (RTV-110);
-* an Item that carries its own Item Tax Template is reported by the site check, and its VAT sale or return is
-  refused with nothing left behind, whatever ``add_taxes_from_item_tax_template`` says (RTV-106);
+* an Item that carries its own Item Tax Template is reported by the site check, and its VAT sale without a
+  category is refused with nothing left behind, whatever ``add_taxes_from_item_tax_template`` says (RTV-106).
+  A sale with a category posts at that category, and a return at the rate of its sale (RTV-134);
+* RTV-134: zero-rated and exempt lines carry no VAT; their returns, voids and give-backs follow the sale, also
+  after VAT is turned off; an undecided line is refused until it is repaired; a replay notices another rate; and
+  a page waits while the site cannot tax it right;
 * a sale posted while the switch was off is returned WITHOUT tax after the switch is turned on (a
   credit note copies its original's treatment).
 
@@ -28,6 +32,8 @@ try:
 	import frappe
 except ImportError:  # the frappe-free unit-test environment
 	frappe = None
+
+from retail_tower_erpnext_connector.connector.posting.give_back_item import GIVE_BACK_ITEM_CODE
 
 STORE = "7b1e2a3b-4c5d-4e6f-8a9b-0c1d2e3f1688"
 CUSTOMER = "RT1688 Bench Customer"
@@ -68,6 +74,8 @@ class _Client:
 
 
 class TestVatPostingOnBench(unittest.TestCase):
+	treatments: dict = {}  # RTV-134: {item code: vatTreatment} of the sales a test builds  # noqa: RUF012
+
 	def setUp(self):
 		if not _connected_site():
 			self.skipTest("needs a bench site with the app installed (bench run-tests)")
@@ -93,6 +101,21 @@ class TestVatPostingOnBench(unittest.TestCase):
 
 	# ------------------------------------------------------------------ site fixtures (rolled back)
 
+	def _give_back_item(self, group):
+		"""As the app creates it on a migrate; a site set up after its install has none until the next one."""
+		if not frappe.db.exists("Item", GIVE_BACK_ITEM_CODE):
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": GIVE_BACK_ITEM_CODE,
+					"item_name": GIVE_BACK_ITEM_CODE,
+					"item_group": group,
+					"stock_uom": "Nos",
+					"is_stock_item": 0,
+					"is_sales_item": 1,
+				}
+			).insert(ignore_permissions=True, set_name=GIVE_BACK_ITEM_CODE)
+
 	def _prepare_site(self) -> str:
 		company = self.company
 		warehouse = frappe.get_all(
@@ -117,6 +140,7 @@ class TestVatPostingOnBench(unittest.TestCase):
 						"valuation_rate": 5,
 					}
 				).insert(ignore_permissions=True, set_name=code)
+		self._give_back_item(group)
 		if not frappe.db.exists("Customer", CUSTOMER):
 			frappe.get_doc(
 				{
@@ -162,7 +186,9 @@ class TestVatPostingOnBench(unittest.TestCase):
 
 	def _sale(self, external_id):
 		def line(code, unit, qty, amount):
+			category = {"vatTreatment": self.treatments[code]} if code in self.treatments else {}
 			return {
+				**category,
 				"lineRef": f"{LINE[code]}{external_id[-4:]}",
 				"lineName": code,
 				"unitPrice": unit,
@@ -205,16 +231,27 @@ class TestVatPostingOnBench(unittest.TestCase):
 			}
 		)
 
-	def _return(self, ref, external_id, line_code, qty, amount):
+	def _return(self, ref, external_id, line_code, qty, amount, **line):
 		sale_line = next(line for line in self._sale(external_id)["lines"] if line["lineName"] == line_code)
+		refund = str(Decimal(amount) + Decimal(line.get("promotionGiveBackAmount", "0")))
 		reversal = {
 			"sourceSystem": "pos-pulse",
 			"externalId": external_id,
 			"reversalKind": "return",
 			"recordedAt": "2026-06-05T09:10:00Z",
 			"businessDate": "2026-06-05",
-			"returnLines": [{"lineRef": sale_line["lineRef"], "quantity": qty, "lineAmount": amount}],
-			"refundTenders": [{"method": "cash", "amount": amount}],
+			"returnLines": [{"lineRef": sale_line["lineRef"], "quantity": qty, "lineAmount": amount, **line}],
+			"refundTenders": [{"method": "cash", "amount": refund}],
+		}
+		return self._work_item(ref, "reversal", external_id, reversalOf=reversal)
+
+	def _void(self, ref, external_id):
+		reversal = {
+			"sourceSystem": "pos-pulse",
+			"externalId": external_id,
+			"reversalKind": "void",
+			"recordedAt": "2026-06-05T09:10:00Z",
+			"businessDate": "2026-06-05",
 		}
 		return self._work_item(ref, "reversal", external_id, reversalOf=reversal)
 
@@ -299,6 +336,18 @@ class TestVatPostingOnBench(unittest.TestCase):
 		self.assertEqual(Decimal(total) - net - tax, rounded)
 		self.assertEqual(self._vat_in_gl(gl), tax)
 
+	def _line_taxes(self, doc):
+		"""Each line's Item Tax Template (its title) and the VAT rate ERPNext applied to it."""
+		from retail_tower_erpnext_connector.connector.posting.vat_policy import effective_rate
+
+		def title(name):
+			return frappe.db.get_value("Item Tax Template", name, "title") if name else ""
+
+		account = self._vat_account()
+		return [
+			(title(i.item_tax_template), effective_rate(i.item_tax_rate, account, "14")) for i in doc.items
+		]
+
 	# ------------------------------------------------------------------ the proof
 
 	def test_a_vat_sale_and_its_return_post_at_the_pos_total_with_the_vat_split_out(self):
@@ -345,11 +394,17 @@ class TestVatPostingOnBench(unittest.TestCase):
 				self.assertEqual(outcome, "permanently_rejected", client.acks)
 				self.assertIn("item_tax_template", client.acks[-1]["reason"]["message"])
 				self.assertFalse(frappe.db.exists("Sales Invoice", {"rt_external_id": external_id}))
-				# a return of a sale posted before the assignment must not take the Item's rate either
+				# RTV-134: a return of a sale posted before the assignment keeps the rate of its sale
 				ref = f"16880000-0000-4000-8000-00000000001{n}"
-				outcome, client = self._offer(self._return(ref, sold, "RT1688-A", "1", "10.49"))
-				self.assertEqual(outcome, "permanently_rejected", client.acks)
-				self.assertIn("item_tax_template", client.acks[-1]["reason"]["message"])
+				ret = self._post(self._return(ref, sold, "RT1688-A", "1", "10.49"))
+				self.assertEqual(self._line_taxes(ret), [("", "14")])
+				self.assertEqual(self._vat_in_gl(self._assert_books(ret, "-10.49")), Decimal("-1.29"))
+		# RTV-134: a sale that says "standard" is standard, whatever its Item says
+		self.treatments = dict.fromkeys(ITEMS, "standard")
+		sale = self._post(
+			self._work_item("16880000-0000-4000-8000-000000000008", "sale_post", "POS-1688-0008")
+		)
+		self.assertEqual(self._line_taxes(sale), [("", "14"), ("", "14")])
 
 	def test_a_vat_sale_is_returned_with_its_vat_after_the_switch_is_turned_off(self):
 		self._switch(True)
@@ -386,3 +441,169 @@ class TestVatPostingOnBench(unittest.TestCase):
 		)
 		self._assert_books(ret, "-9.49")
 		self.assertEqual(len(ret.taxes), 0)
+
+	# ------------------------------------------------------------------ RTV-134: a line's own category
+
+	ZERO = ("RT VAT zero rated", "0")
+	EXEMPT = ("RT VAT exempt", "N/A")
+	STANDARD = ("", "14")
+
+	def _sell(self, number, a, b):
+		self.treatments = {"RT1688-A": a, "RT1688-B": b}
+		ref = f"16880000-0000-4000-8000-00000000{number}"
+		return self._work_item(ref, "sale_post", f"POS-1688-{number}")
+
+	def _refund(self, number, sold, *args, **line):
+		return self._return(f"16880000-0000-4000-8000-00000000{number}", f"POS-1688-{sold}", *args, **line)
+
+	def test_only_the_standard_lines_of_a_mixed_sale_carry_vat(self):
+		self._switch(True)
+		for number, other in (("1340", self.ZERO), ("1345", self.EXEMPT)):
+			treatment = "zero_rated" if other is self.ZERO else "exempt"
+			with self.subTest(treatment=treatment):
+				sale = self._post(self._sell(number, "standard", treatment))
+				gl = self._assert_books(sale, "50.45")
+				self.assertEqual(self._line_taxes(sale), [self.STANDARD, other])
+				self.assertEqual(self._vat_in_gl(gl), Decimal("3.86"))  # of the 31.47 only
+				self._assert_split(sale, gl, "50.45")
+				n = int(number)
+				back = self._post(self._refund(n + 1, number, "RT1688-B", "1", "9.49"))
+				self.assertEqual(self._line_taxes(back), [other])
+				self.assertEqual(self._vat_in_gl(self._assert_books(back, "-9.49")), 0)
+				self._switch(False)  # a return follows its sale after VAT is turned off too
+				back = self._post(self._refund(n + 2, number, "RT1688-A", "1", "10.49"))
+				self.assertEqual(self._line_taxes(back), [self.STANDARD])
+				self.assertEqual(self._vat_in_gl(self._assert_books(back, "-10.49")), Decimal("-1.29"))
+				back = self._post(self._refund(n + 3, number, "RT1688-B", "1", "9.49"))
+				self.assertEqual(self._line_taxes(back), [other])
+				self.assertEqual(self._vat_in_gl(self._assert_books(back, "-9.49")), 0)
+				self._switch(True)
+
+	def test_a_sale_without_any_standard_line_has_no_vat_and_its_void_neither(self):
+		self._switch(True)
+		sale = self._post(self._sell("1350", "exempt", "zero_rated"))
+		self.assertEqual(self._line_taxes(sale), [self.EXEMPT, self.ZERO])
+		self.assertEqual(self._vat_in_gl(self._assert_books(sale, "50.45")), 0)
+		self.assertEqual(_d(sale.net_total), Decimal("50.45"))
+		note = self._post(self._void("16880000-0000-4000-8000-000000001351", "POS-1688-1350"))
+		self.assertEqual(self._line_taxes(note), [self.EXEMPT, self.ZERO])
+		self.assertEqual(self._vat_in_gl(self._assert_books(note, "-50.45")), 0)
+
+	def test_a_give_back_follows_the_line_it_belongs_to(self):
+		self._switch(True)
+		self._post(self._sell("1355", "exempt", "standard"))
+		sums = {"RT1688-A": (self.EXEMPT, Decimal(0)), "RT1688-B": (self.STANDARD, None)}
+		for n, (code, (tax, booked)) in enumerate(sums.items(), start=1356):
+			with self.subTest(code=code):
+				work_item = self._refund(n, "1355", code, "1", "9.00", promotionGiveBackAmount="0.50")
+				note = self._post(work_item)
+				self.assertEqual(self._line_taxes(note), [tax, tax])
+				held = self._vat_in_gl(self._assert_books(note, _d(note.grand_total)))
+				self.assertEqual(held, _d(note.total_taxes_and_charges) if booked is None else booked)
+
+	def test_an_undecided_line_is_refused_by_name_and_posts_once_repaired(self):
+		self._switch(True)
+		outcome, client = self._offer(self._sell("1360", "standard", "unclassified"))
+		self.assertEqual(outcome, "permanently_rejected")
+		self.assertIn("'RT1688-B' (not decided)", client.acks[-1]["reason"]["message"])
+		self.assertFalse(frappe.db.exists("Sales Invoice", {"rt_external_id": "POS-1688-1360"}))
+		sale = self._post(self._sell("1360", "standard", "exempt"))
+		self.assertEqual(self._line_taxes(sale), [self.STANDARD, self.EXEMPT])
+		# an invoice that exists is answered for, whatever the feed says of its category now
+		undecided = self._sell("1360", "standard", "unclassified")
+		self.assertEqual(self._offer(undecided)[0], "posted")
+		# ... also when the run stopped before the Posting Log had it
+		frappe.db.delete("Posting Log", {"external_id": "POS-1688-1360"})
+		self.assertEqual(self._offer(undecided)[0], "posted")
+		self.assertEqual(frappe.db.count("Sales Invoice", {"rt_external_id": "POS-1688-1360"}), 1)
+
+	def test_with_vat_off_the_category_changes_nothing(self):
+		self._switch(False)
+		sale = self._post(self._sell("1365", "exempt", "unclassified"))
+		self._assert_books(sale, "50.45")
+		self.assertEqual(len(sale.taxes), 0)
+		self.assertEqual([i.item_tax_template or "" for i in sale.items], ["", ""])
+
+	def test_a_sale_with_an_invoice_is_answered_whatever_the_site_lacks_now(self):
+		from retail_tower_erpnext_connector.connector.posting import frappe_glue
+		from retail_tower_erpnext_connector.connector.posting.vat_policy import PageHeld
+
+		self._switch(True)
+		posted = self._sell("1390", "standard", "exempt")
+		self._post(posted)
+		waiting = self._sell("1391", "standard", "exempt")
+		name = frappe.db.get_value("Item Tax Template", {"title": "RT VAT exempt", "company": self.company})
+		frappe.db.set_value("Item Tax Template", name, "disabled", 1)
+		with self.assertRaisesRegex(PageHeld, "POS-1688-1391"):
+			frappe_glue.hold_page([posted, waiting])
+		for logged in (True, False):
+			with self.subTest(logged=logged):
+				if not logged:  # the run stopped before the Posting Log had it
+					frappe.db.delete("Posting Log", {"external_id": "POS-1688-1390"})
+				frappe_glue.hold_page([posted])
+				self.assertEqual(self._offer(posted)[0], "posted")
+		self.assertEqual(frappe.db.count("Sales Invoice", {"rt_external_id": "POS-1688-1390"}), 1)
+
+	def test_a_replay_notices_a_line_posted_at_another_rate(self):
+		self._switch(True)
+		sale = self._post(self._sell("1370", "standard", "zero_rated"))
+		self.assertEqual(self._offer(self._sell("1370", "standard", "zero_rated"))[0], "posted")
+		outcome, client = self._offer(self._sell("1370", "standard", "standard"))
+		self.assertEqual(outcome, "reconciliation_required", client.acks)
+		self.assertIn("line 2 VAT rate 0 is not the sent 14", client.acks[-1]["reason"]["message"])
+		# an older feed without the field, and a template renamed since, change nothing
+		title = sale.items[1].item_tax_template
+		frappe.db.set_value("Item Tax Template", title, "title", "Renamed")
+		self.assertEqual(self._offer(self._sell("1370", "standard", "zero_rated"))[0], "posted")
+		self.treatments = {}
+		again = self._work_item("16880000-0000-4000-8000-000000001370", "sale_post", "POS-1688-1370")
+		self.assertEqual(self._offer(again)[0], "posted")
+
+	def test_a_replayed_credit_note_must_be_taxed_as_its_sale(self):
+		self._switch(True)
+		self._post(self._sell("1380", "standard", "exempt"))
+		self._post(self._sell("1385", "standard", "exempt"))
+		notes = (
+			self._refund(1381, "1380", "RT1688-A", "1", "10.49"),
+			self._void("16880000-0000-4000-8000-000000001386", "POS-1688-1385"),
+		)
+		for work_item in notes:
+			with self.subTest(kind=work_item.reversal_of.reversal_kind):
+				note = self._post(work_item)
+				self.assertEqual(self._offer(work_item)[0], "posted")
+				frappe.db.set_value(
+					"Sales Invoice Item", note.items[0].name, "item_tax_rate", self._other_rate()
+				)
+				outcome, client = self._offer(work_item)
+				self.assertEqual(outcome, "reconciliation_required", client.acks)
+				self.assertIn("line 1 VAT rate", client.acks[-1]["reason"]["message"])
+
+	def _other_rate(self):
+		return frappe.as_json({self._vat_account(): 5})
+
+	def test_a_page_waits_while_the_site_cannot_tax_it(self):
+		from retail_tower_erpnext_connector.connector.posting import frappe_glue
+		from retail_tower_erpnext_connector.connector.posting.vat_policy import PageHeld
+
+		self._switch(True)
+		exempt = self._sell("1375", "standard", "exempt")
+		self.treatments = {}
+		plain = self._work_item("16880000-0000-4000-8000-000000001376", "sale_post", "POS-1688-1376")
+		frappe_glue.hold_page([exempt, plain])
+		frappe.db.set_single_value("Connector Settings", "vat_line_treatment_required", 1)
+		frappe.clear_cache()
+		with self.assertRaisesRegex(PageHeld, "POS-1688-1376"):
+			frappe_glue.hold_page([exempt, plain])
+		frappe_glue.hold_page([exempt])
+		name = frappe.db.get_value("Item Tax Template", {"title": "RT VAT exempt", "company": self.company})
+		frappe.db.set_value("Item Tax Template", name, "disabled", 1)
+		with self.assertRaisesRegex(PageHeld, "RT VAT exempt"):
+			frappe_glue.hold_page([exempt])
+		outcome, client = self._offer(exempt)  # past the hold, it is offered again and never posted at 14%
+		self.assertEqual(outcome, "failed_transient", client.acks)
+		# VAT turned on after the page was let through: the site's mark counts for the invoice too
+		outcome, client = self._offer(plain)
+		self.assertEqual(outcome, "failed_transient", client.acks)
+		self.assertFalse(frappe.db.exists("Sales Invoice", {"rt_external_id": "POS-1688-1376"}))
+		self._switch(False)
+		frappe_glue.hold_page([exempt, plain])  # VAT off: nothing waits

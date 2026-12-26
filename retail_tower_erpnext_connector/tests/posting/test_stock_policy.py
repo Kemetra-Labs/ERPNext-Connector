@@ -99,6 +99,16 @@ class TestVoidLinkage:
 		assert src["update_stock"] == 1
 		assert "sales_invoice_item" not in src["items"][0]
 
+	def test_with_vat_each_line_takes_the_tax_of_its_original_row(self):
+		first, second = _original_rows()
+		original = [first, {**second, "item_tax_template": "Exempt", "item_tax_rate": '{"VAT": "N/A"}'}]
+		doc = {**_doc(is_return=1), "taxes": [{"rate": "14"}]}
+		linked = _link(doc, original_items=original)
+		assert [i["item_tax_template"] for i in linked["items"]] == ["", "Exempt"]
+		rates = ["{}", '{"VAT": "N/A"}']
+		assert [i["item_tax_rate"] for i in linked["items"]] == rates
+		assert sp.original_line_taxes(doc["items"], original, by_ref=False) == rates
+
 	def test_line_count_mismatch_fails_closed(self):
 		with pytest.raises(sp.ReturnLineMismatch):
 			_link(original_items=_original_rows()[:1])
@@ -349,6 +359,24 @@ class TestReturnLinkage:
 		give_back = linked["items"][1]
 		assert "sales_invoice_item" not in give_back
 		assert (give_back["warehouse"], give_back["uom"]) == ("Map WH", "Current UOM")
+
+	def test_with_vat_each_row_takes_the_tax_of_its_original_row(self):
+		# RTV-134: the original decides, also when its Item got a tax of its own since the sale.
+		zero = {"item_tax_template": "Zero", "item_tax_rate": '{"VAT": 0.0}'}
+		original = [{**_original_with_refs()[0], **zero}, _original_with_refs()[1]]
+		doc = _return_doc(
+			(_B, "ITEM-B", "-1"), (_A, "ITEM-A", "-1"), (f"{_A}#give-back", "RT-PROMO-GIVEBACK", "-1")
+		)
+		linked = _link_return({**doc, "taxes": [{"rate": "14"}]}, original_items=original)
+		assert [(i["item_tax_template"], i["item_tax_rate"]) for i in linked["items"]] == [
+			("", "{}"),
+			tuple(zero.values()),
+			tuple(zero.values()),  # a give-back follows the line it belongs to
+		]
+		rates = [i["item_tax_rate"] for i in linked["items"]]
+		assert sp.original_line_taxes(doc["items"], original, by_ref=True) == rates
+		# without VAT on the credit note nothing is added
+		assert all("item_tax_template" not in i for i in _link_return(doc, original_items=original)["items"])
 
 	def test_a_give_back_row_without_its_line_on_the_return_is_refused(self):
 		doc = _return_doc((_B, "ITEM-B", "-1"), (f"{_A}#give-back", "RT-PROMO-GIVEBACK", "-1"))

@@ -121,6 +121,7 @@ class TestProvisionerVat(unittest.TestCase):
 		self.assertTrue(o.account_is_tax)
 		self.assertEqual(o.sales_rows, vat.wanted_sales_rows(o.account))
 		self.assertEqual(o.exempt_rows, vat.wanted_exempt_rows(o.account))
+		self.assertEqual(o.zero_rows, vat.wanted_zero_rows(o.account))
 		self.assertTrue(o.sales_template_disabled, "the switch must start off")
 		root = frappe.db.get_value("Account", o.account, "root_type")
 		self.assertEqual(root, "Liability")
@@ -137,6 +138,55 @@ class TestProvisionerVat(unittest.TestCase):
 		self.assertEqual(self._ensure(True)["applied"], [])
 		off = self._ensure(False)
 		self.assertEqual(off["applied"], [f"disable_sales_template:{vat.SALES_TEMPLATE_TITLE}"])
+
+	# --- RTV-134: the line templates (version 3) ----------------------------------------------------
+
+	def _as_version_2(self):
+		"""The site as version 2 left it: no zero-rated template, and an exempt one at 0%."""
+		self._ensure(False)
+		o = self.ops.observe_vat(self.company)
+		frappe.delete_doc("Item Tax Template", o.zero_template, force=True, ignore_permissions=True)
+		doc = frappe.get_doc("Item Tax Template", o.exempt_template)
+		doc.set("taxes", [{"tax_type": o.account, "tax_rate": 0, "not_applicable": 0}])
+		doc.save(ignore_permissions=True)
+		return o
+
+	def test_a_version_2_site_is_brought_up_to_date(self):
+		o = self._as_version_2()
+		self.assertEqual(
+			self._ensure(False)["applied"],
+			[f"set_exempt_rows:{o.exempt_template}", f"create_zero_template:{vat.ZERO_TEMPLATE_TITLE}"],
+		)
+		after = self.ops.observe_vat(self.company)
+		self.assertEqual(after.zero_rows, vat.wanted_zero_rows(o.account))
+		self.assertEqual(after.exempt_rows, vat.wanted_exempt_rows(o.account))
+		self.assertEqual(self._ensure(False)["applied"], [])
+
+	def test_a_wrong_template_in_use_is_reported_and_vat_does_not_go_on(self):
+		o = self._as_version_2()
+		item = frappe.get_doc("Item", self._item())
+		item.append("taxes", {"item_tax_template": o.exempt_template})
+		item.save(ignore_permissions=True)
+		self._ensure(False)
+		self.assertEqual(self._state()["lineTemplates"], [f"in_use:{o.exempt_template}"])
+		rate = frappe.db.get_value(
+			"Item Tax Template Detail", {"parent": o.exempt_template}, "not_applicable"
+		)
+		self.assertEqual(rate, 0)  # not rewritten under the Item that uses it
+		with self.assertRaises(Exception) as caught:
+			self._ensure(True)
+		self.assertIn(o.exempt_template, str(caught.exception))
+		self.assertFalse(self._state()["registered"])
+
+	def test_a_retitled_template_does_not_keep_vat_from_going_off(self):
+		self._ensure(True)
+		o = self.ops.observe_vat(self.company)
+		for name in (o.zero_template, o.exempt_template):
+			frappe.db.set_value("Item Tax Template", name, "title", f"Edited {name}")
+		applied = self._ensure(False)["applied"]
+		self.assertFalse(self._state()["registered"])
+		failed = [a for a in applied if a.startswith("failed:") and a.endswith(":DuplicateEntryError")]
+		self.assertEqual(len(failed), 2, applied)
 
 	# --- RT-1694: the fenced switch ------------------------------------------------------------------
 
