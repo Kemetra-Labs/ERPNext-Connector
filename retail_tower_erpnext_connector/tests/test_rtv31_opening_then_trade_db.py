@@ -26,6 +26,8 @@ from collections import defaultdict
 from decimal import Decimal
 from unittest import mock
 
+from retail_tower_erpnext_connector.connector.posting.waiting_items import AnswerWithheld
+
 try:
 	import frappe
 except ImportError:  # the frappe-free unit-test environment
@@ -479,11 +481,11 @@ class TestTradingOnOpeningStockOnBench(unittest.TestCase):
 		self.assertEqual(self._bin(FREE)[:2], (Decimal(0), Decimal(0)))
 
 	def _assert_the_count_waits(self, number, *lines):
-		"""The chunk posts nothing, and ERPNext's own recalculation job is queued (RTV-55)."""
+		"""The chunk posts nothing and is not answered (RTV-126), and ERPNext's own recalculation job is queued
+		(RTV-55)."""
 		job = "frappe.core.doctype.scheduled_job_type.scheduled_job_type.ScheduledJobType.enqueue"
-		with mock.patch(job) as enqueue:
-			outcome, ack = self._count(number, *lines)
-		self.assertEqual((outcome, ack["outcome"]), ("failed_transient", "failed_transient"))
+		with mock.patch(job) as enqueue, self.assertRaises(AnswerWithheld):
+			self._count(number, *lines)
 		enqueue.assert_called_once_with(force=True)
 		self.assertEqual(self._reconciliations(number), [])
 

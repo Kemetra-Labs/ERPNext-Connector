@@ -27,8 +27,10 @@ What the leg guarantees (RT-292 comments 17219/17223/17224, Confluence 78938114 
   - a zero cost is accepted only for stock ERPNext itself holds at zero (RTV-49), never for a missing one;
   - a count is not posted while ERPNext is still recalculating costs up to its cut (RTV-55): it would fix the old
     cost, and the correction would then be booked as a loss that did not happen. ERPNext's own job is started and
-    the chunk is ``failed_transient``; Backend-Core's retry budget ends the wait. A recalculation that failed
-    needs a person, so the chunk is refused at once with its name;
+    the chunk is left unanswered (RTV-126), so it waits without using Backend-Core's retry budget and is offered
+    again on the next run. Once the recalculation has been unfinished for a day the chunk is ``failed_transient``,
+    and the retry budget ends the wait. A recalculation that failed needs a person, so the chunk is refused at once
+    with its name;
   - lines already at their target are a verified no-op: no document, an explicit ``verified_noop``
     ack with the per-line evidence, never a fabricated ``documentRef``;
   - after the write the Stock Ledger ``qty_after`` of every posted row must equal the target and the
@@ -59,6 +61,7 @@ from .posting_time import format_time
 from .reasons import plain_bounded_message
 from .transport import PostingFeedClient
 from .uom import UnmappedUnit, UomMap
+from .waiting_items import AnswerWithheld
 
 STOCK_RECONCILIATION = "Stock Reconciliation"
 
@@ -128,6 +131,7 @@ class CostRecalculation:
 
 	name: str
 	failed: bool  # ERPNext does not retry a failed one: a person restarts or cancels it
+	stuck: bool = False  # waiting for more than a day: not a long recalculation any more
 
 
 @dataclass(frozen=True)
@@ -431,6 +435,10 @@ class _Acker(AckSender):
 		self._port = port
 		self.created: ErpnextDocumentRef | None = None  # set once this run has submitted a document
 
+	@property
+	def work_item_ref(self) -> str:
+		return self._item.work_item_ref
+
 	def _send(self, ack: OutcomeAckRequest, outcome: str, *, commit: bool = False) -> str:
 		if commit:
 			self._port.commit()  # RT-458: the ERP effects are durable before Backend-Core hears of them
@@ -624,7 +632,12 @@ def _recalculation_first(
 			"cancel it in ERPNext",
 		)
 	port.start_cost_recalculation()
-	return acker.transient()
+	if recalculation.stuck:
+		return acker.transient()
+	# RTV-126: a backlog can take longer than the few minutes the retry budget lasts. Say nothing; the poller keeps
+	# the chunk and its cursor, and offers it again.
+	port.commit()
+	raise AnswerWithheld(acker.work_item_ref)
 
 
 def _decide(

@@ -211,6 +211,7 @@ class FrappeCountPort:
 				"item_code",
 				"voucher_type",
 				"voucher_no",
+				"creation",
 			],
 			order_by="posting_date asc, creation asc",
 		)
@@ -219,8 +220,22 @@ class FrappeCountPort:
 		for row in before:
 			if row["status"] == "Failed" and self._can_reprice(row, item_codes):
 				return CostRecalculation(row["name"], failed=True)
-		waiting = next((r for r in before if r["status"] != "Failed"), None)
-		return CostRecalculation(waiting["name"], failed=False) if waiting else None
+		waiting = [r for r in before if r["status"] != "Failed"]
+		if not waiting:
+			return None
+		from frappe.utils import add_to_date, get_datetime, now_datetime
+
+		oldest = min(waiting, key=lambda r: r["creation"])
+		day_ago = add_to_date(now_datetime(), days=-1)
+		# A long queue that still completes entries is slow, not stuck, but no count is held for more than a week.
+		created = get_datetime(oldest["creation"])
+		stuck = created < add_to_date(now_datetime(), days=-7) or (
+			created < day_ago
+			and not frappe.db.exists(
+				"Repost Item Valuation", {"status": "Completed", "modified": [">", day_ago]}
+			)
+		)
+		return CostRecalculation(oldest["name"], failed=False, stuck=stuck)
 
 	def _can_reprice(self, repost: dict, item_codes: set[str]) -> bool:
 		"""The repost is of a counted Item, or of one that was made into another Item (repack, manufacture)."""
@@ -251,7 +266,7 @@ class FrappeCountPort:
 		)
 
 	def start_cost_recalculation(self) -> None:
-		"""Queue ERPNext's own repost job now: it runs hourly, and Backend-Core stops retrying after minutes.
+		"""Queue ERPNext's own repost job now: it runs hourly, and the count waits until it is done.
 
 		ERPNext keeps its configured time slot and never queues the job twice. Best effort: the chunk is retried
 		either way."""

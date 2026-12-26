@@ -421,14 +421,23 @@ class TestCostRecalculation:
 	_FAILED = cf.CostRecalculation("RIV-2", failed=True)
 
 	def test_a_waiting_recalculation_is_started_and_the_count_posts_on_a_later_offer(self):
+		"""RTV-126: nothing is said while it waits, so no retry of Backend-Core's budget is used."""
 		port = _Port()
 		port.recalculation = self._WAITING
+		for _ in range(20):
+			with pytest.raises(cf.AnswerWithheld):
+				_run(port=port)
+		assert (port.submitted, port.recalculations_started, port.committed) == ([], 20, 20)
+		port.recalculation = None
+		outcome, _, _, _ = _run(port=port)
+		assert (outcome, len(port.submitted), port.recalculations_started) == ("posted", 1, 20)
+
+	def test_a_recalculation_unfinished_for_a_day_spends_the_retry_budget(self):
+		port = _Port()
+		port.recalculation = cf.CostRecalculation("RIV-3", failed=False, stuck=True)
 		outcome, client, _, _ = _run(port=port)
 		assert (outcome, port.submitted, port.recalculations_started) == ("failed_transient", [], 1)
 		assert _ack(client)["outcome"] == "failed_transient"
-		port.recalculation = None
-		outcome, _, _, _ = _run(port=port)
-		assert (outcome, len(port.submitted), port.recalculations_started) == ("posted", 1, 1)
 
 	def test_a_failed_recalculation_refuses_the_count_with_its_name(self):
 		port = _Port()
@@ -442,7 +451,8 @@ class TestCostRecalculation:
 		port = _Port()
 		port.balance_at = lambda *_: cf.LedgerBalance(Decimal(12), booked_value=Decimal(120))
 		port.recalculation = self._WAITING
-		assert _run(_item([_line_wire(1, _PAIR, "13")]), port)[0] == "failed_transient"
+		with pytest.raises(cf.AnswerWithheld):
+			_run(_item([_line_wire(1, _PAIR, "13")]), port)
 
 	def test_a_chunk_that_needs_no_cost_does_not_wait(self):
 		port = _Port()
