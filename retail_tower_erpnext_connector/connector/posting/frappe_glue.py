@@ -46,6 +46,14 @@ from .batch_policy import (
 )
 from .builder import LineDiscountNotPostable, SaleTaxNotPosted, UnmappedUnit, build_sales_invoice
 from .contracts import ErpnextDocumentRef, OutcomeAckRequest, PostingWorkItem
+from .credit_reversal import (
+	adjustment_of,
+	assert_credit_note_amounts,
+	assert_debt_lowered,
+	is_credit_reversal,
+	outstanding_for_self,
+	payer_of,
+)
 from .errors import UnmappedPayer
 from .frappe_count_port import FrappeCountPort
 from .frappe_exceptions import _dup_provenance_exceptions, _transient_exceptions
@@ -304,13 +312,13 @@ def _replay_expected(
 	carry tenders that do not sum to its lines (``TenderMismatch`` would make it unverifiable). A
 	return keeps its refund tenders, which its builder requires.
 
-	RT-419: a payer-bearing sale keeps its tenders. Its coverage check (Σ tenders + Σ responsibilities =
-	Σ lines) needs them, there are no pre-RT-419 sales of that shape to be unverifiable, and the customer
-	stays compared (:func:`replay_exemptions`): the payer link is the Customer name.
+	RT-419: a payer-bearing sale keeps its tenders, and so does its void (RTV-112). Their coverage checks
+	need them, there are no pre-RT-419 sales of that shape to be unverifiable, and the customer stays
+	compared (:func:`replay_exemptions`): the payer link is the Customer name.
 
 	RTV-134: when the existing invoice carries the VAT row (``held_taxes``), each line is held to its VAT rate.
 	"""
-	if not (work_item.kind == "sale_post" and work_item.sale.responsibilities):
+	if not work_item.sale.responsibilities:
 		work_item = dataclasses.replace(work_item, sale=dataclasses.replace(work_item.sale, tenders=()))
 	if work_item.kind == "reversal":
 		stand_in = _NotCompared()
@@ -646,6 +654,7 @@ _REVERSAL_BUILD_VALIDATION_ERRORS = (
 	UnmappedStore,
 	UnmappedTender,
 	TenderMismatch,
+	CoverageMismatch,  # RTV-112: cash paid back + debt cancelled differs from the reversed lines
 	LineDiscountNotPostable,  # RT-857: a void / refund composes on the sale builder
 	SaleTaxNotPosted,  # RT-1312 F5: ... and so inherits its tax guard
 	UnsupportedTaxRows,  # RT-1688: the original carries tax rows the credit note cannot copy exactly
@@ -1055,6 +1064,7 @@ def _submit_and_record(
 	store: IdempotencyStore,
 	correlation_id: str,
 	prepare=None,
+	credit: _CreditSettlement | None = None,
 ) -> str:
 	"""The shared tail of both legs: batch guard → submit → record in the Posting Log → ack.
 
@@ -1070,6 +1080,7 @@ def _submit_and_record(
 		doc_payload,
 		batch_intents,
 		prepare=prepare,
+		credit=credit,
 		client=client,
 		store=store,
 		correlation_id=correlation_id,
@@ -1088,6 +1099,7 @@ def _submit_or_reject(
 	batch_intents: dict[int, str],
 	*,
 	prepare,
+	credit: _CreditSettlement | None = None,
 	client: PostingFeedClient,
 	store: IdempotencyStore,
 	correlation_id: str,
@@ -1114,6 +1126,7 @@ def _submit_or_reject(
 			batch_intents,
 			expected_outstanding=_expected_outstanding(work_item),
 			frozen_warehouse=_frozen_warehouse(work_item),
+			credit=credit,
 		)
 		document_ref = ErpnextDocumentRef(doctype=_SALES_INVOICE, name=sinv.name)
 	except _transient_exceptions() as exc:
@@ -1346,8 +1359,16 @@ def _post_reversal(
 	# Batch through sales_invoice_item, so the original row must hold exactly one in its bundle.
 	# Then submit, record and ack exactly like the forward path (:func:`_submit_or_reject`: the
 	# crash-window recovery is keyed on the reversal's work_item_ref provenance, #28 re-key).
+	credit = _CreditSettlement(original_name) if is_credit_reversal(work_item) else None
 	return _submit_and_record(
-		work_item, key, doc_payload, client=client, store=store, correlation_id=correlation_id
+		work_item,
+		key,
+		doc_payload,
+		prepare=None if credit is None else lambda payload: credit.choose(work_item, payload),
+		credit=credit,
+		client=client,
+		store=store,
+		correlation_id=correlation_id,
 	)
 
 
@@ -1398,7 +1419,21 @@ def _link_original_or_reject(
 	kind = work_item.reversal_of.reversal_kind if work_item.reversal_of is not None else None
 	if kind in ("void", "return"):
 		try:
-			doc_payload = _link_to_original(kind, doc_payload, _read_original_invoice(original_name))
+			original = _read_original_invoice(original_name)
+			# RTV-112: a credit sale's credit note only ever lowers the debt of the Customer who owes it.
+			if is_credit_reversal(work_item) and original["customer"] != payer_of(work_item):
+				return _reject(
+					client,
+					work_item,
+					correlation_id,
+					FailureKind.VALIDATION,
+					f"the payer {payer_of(work_item)!r} is not the Customer of the original invoice "
+					f"{original_name} ({original['customer']!r})",
+				)
+			doc_payload = _link_to_original(kind, doc_payload, original)
+			if is_credit_reversal(work_item):
+				# The payer may have been given another receivable account since the sale posted.
+				doc_payload = {**doc_payload, "debit_to": original["debit_to"]}
 		except _transient_exceptions() as exc:  # RT-1312 Phase 2 item 6: a retryable read, re-offered
 			return _ack_transient(client, work_item, correlation_id, exc)
 		except ReturnLineMismatch as exc:
@@ -1495,6 +1530,59 @@ def _recover_or_reject_unsupported(
 _SUBMIT_SAVEPOINT = "rt_posting_submit"
 
 
+class _CreditSettlement:
+	"""RTV-112: how one credit sale's credit note lowers the payer's debt. ⏳ BENCH-VALIDATION."""
+
+	def __init__(self, original: str) -> None:
+		self.original = original
+		self.outstanding_before: object = None
+		self.adjustment = Decimal(0)
+		self.for_self = 0
+
+	def choose(self, work_item: PostingWorkItem, doc_payload: dict) -> dict:
+		"""Lock the original invoice and set ``update_outstanding_for_self`` from what it still owes.
+
+		Nothing is pending here, so the commit only starts a fresh snapshot: the lock is then the first
+		read of the transaction, and a payment entered meanwhile is seen, not overwritten.
+		"""
+		frappe.db.commit()
+		self.outstanding_before = frappe.db.get_value(
+			_SALES_INVOICE, self.original, "outstanding_amount", for_update=True
+		)
+		self.adjustment = adjustment_of(work_item)
+		self.for_self = outstanding_for_self(self.outstanding_before, self.adjustment)
+		return {**doc_payload, "update_outstanding_for_self": self.for_self}
+
+	def assert_amounts(self, sinv, doc_payload: dict) -> None:
+		"""Between insert and submit: the cash and the total are exactly the ones sent."""
+		payments = doc_payload.get("payments")
+		assert_credit_note_amounts(
+			{
+				**{field: sinv.get(field) for field in SETTLED_FIELDS},
+				"currency": sinv.get("currency"),
+				"party_account_currency": sinv.get("party_account_currency"),
+			},
+			paid=payments_total(payments) if payments else "0",
+			total=payments_total(doc_payload["items"]),
+		)
+
+	def settle(self, sinv) -> None:
+		"""After submit: clear ERPNext's false open amount and read both debts back."""
+		from erpnext.accounts.utils import update_voucher_outstanding
+
+		sinv.reload()
+		if not self.for_self and sinv.is_pos:
+			# ERPNext leaves a paid-out credit note open for the debt it already took off the original.
+			update_voucher_outstanding(_SALES_INVOICE, sinv.name, sinv.debit_to, "Customer", sinv.customer)
+		assert_debt_lowered(
+			for_self=self.for_self,
+			adjustment=self.adjustment,
+			original_before=self.outstanding_before,
+			original_after=frappe.db.get_value(_SALES_INVOICE, self.original, "outstanding_amount"),
+			credit_note_outstanding=frappe.db.get_value(_SALES_INVOICE, sinv.name, "outstanding_amount"),
+		)
+
+
 def _expected_outstanding(work_item: PostingWorkItem) -> str | None:
 	"""RT-419: the payer's share the posted invoice must leave outstanding; ``None`` for any other item.
 
@@ -1536,6 +1624,7 @@ def _submit_atomically(
 	*,
 	expected_outstanding: str | None = None,
 	frozen_warehouse: str | None = None,
+	credit: _CreditSettlement | None = None,
 ):
 	"""Insert + submit one Sales Invoice as a unit: on ANY failure, undo it before re-raising (RT-48).
 
@@ -1568,7 +1657,10 @@ def _submit_atomically(
 		if mismatch is not None:
 			raise RepresentationMismatch(mismatch)
 		# RT-78 / RT-419: verify ERPNext's computed totals settle the invoice exactly before submitting.
-		_assert_settlement(sinv, doc_payload, expected_outstanding)
+		if credit is None:
+			_assert_settlement(sinv, doc_payload, expected_outstanding)
+		else:
+			credit.assert_amounts(sinv, doc_payload)
 		sinv.submit()
 		if batch_intents:
 			_verify_batch_postings(sinv.name, batch_intents, inward=bool(doc_payload.get("is_return")))
@@ -1576,6 +1668,8 @@ def _submit_atomically(
 			_verify_stock_ledger(
 				sinv.name, inward=bool(doc_payload.get("is_return")), frozen_warehouse=frozen_warehouse
 			)
+		if credit is not None:
+			credit.settle(sinv)
 	except BaseException:
 		try:
 			frappe.db.rollback(save_point=_SUBMIT_SAVEPOINT)
@@ -1585,6 +1679,10 @@ def _submit_atomically(
 			# un-acked survives a deadlock anyway; acked work was committed per item) and re-raise the
 			# ORIGINAL error, so a deadlock still reaches the transient mapping instead of being
 			# masked as an unclassified permanent rejection.
+			frappe.db.rollback()
+		if credit is not None:
+			# RTV-112: a savepoint rollback keeps the lock on the original invoice; end the transaction so a
+			# payment entered meanwhile is not blocked. Earlier items are already committed.
 			frappe.db.rollback()
 		raise
 	return sinv
@@ -2028,7 +2126,7 @@ def _read_original_invoice(name: str) -> dict:
 		frappe.db.get_value(
 			_SALES_INVOICE,
 			name,
-			["update_stock", "disable_rounded_total", "is_pos", "customer", "company"],
+			["update_stock", "disable_rounded_total", "is_pos", "customer", "company", "debit_to"],
 			as_dict=True,
 		)
 		or {}
@@ -2044,6 +2142,7 @@ def _read_original_invoice(name: str) -> dict:
 		"disable_rounded_total": int(flags.get("disable_rounded_total") or 0),
 		"is_pos": int(flags.get("is_pos") or 0),
 		"customer": flags.get("customer"),
+		"debit_to": flags.get("debit_to"),
 		"company": flags.get("company"),  # RT-378: the credit note lands on the original's company
 		"items": _original_rows(name),
 		"payments": [dict(row) for row in payments],

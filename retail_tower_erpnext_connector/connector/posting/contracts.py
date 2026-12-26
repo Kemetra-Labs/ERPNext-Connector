@@ -275,6 +275,33 @@ class RefundTender:
 		return cls(method="cash", amount=_non_negative_amount(w, "amount", "RefundTender"))
 
 
+@dataclass(frozen=True)
+class ReceivableAdjustment:
+	"""012 ``ReceivableAdjustment`` (RTV-112): the part of a credit sale's reversal that lowers the payer's debt.
+
+	Backend-Core computes it; the connector only checks that it and the cash paid out add up to the credit
+	note. ``adjustment_ref`` is written to the credit note's remarks.
+	"""
+
+	adjustment_ref: str
+	amount: str
+
+	@classmethod
+	def from_wire(cls, wire: object) -> ReceivableAdjustment:
+		w = _require_object(wire, "ReceivableAdjustment")
+		ref = w.get("adjustmentRef")
+		if not isinstance(ref, str) or not _TENDER_REF_RE.fullmatch(ref):
+			raise ValueError(
+				f"ReceivableAdjustment.adjustmentRef must be a canonical uuid string, got {ref!r}"
+			)
+		amount = w.get("amount")
+		if not isinstance(amount, str) or not _POSITIVE_DECIMAL_RE.fullmatch(amount):
+			raise ValueError(
+				f"ReceivableAdjustment.amount must be a strictly positive exact-decimal string, got {amount!r}"
+			)
+		return cls(adjustment_ref=ref, amount=amount)
+
+
 def _parse_list(raw: object, field: str, parse) -> tuple:
 	if not isinstance(raw, list):
 		raise ValueError(f"ReversalRef.{field} must be a list, got {type(raw).__name__}")
@@ -316,6 +343,8 @@ class ReversalRef:
 	# RT-16 / RT-14 D1+D3: only on a `return` — the returned lines and how the cash was paid out.
 	return_lines: tuple[ReturnLine, ...] = ()
 	refund_tenders: tuple[RefundTender, ...] = ()
+	# RTV-112: only on a `void` or `return` of a credit sale whose reversal lowers the payer's debt.
+	receivable_adjustment: ReceivableAdjustment | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> ReversalRef:
@@ -324,6 +353,11 @@ class ReversalRef:
 			raise ValueError(f"reversalKind must be one of {sorted(REVERSAL_KINDS)}, got {kind!r}")
 		recorded_at = _optional_instant(wire, "recordedAt")
 		return_lines, refund_tenders = _parse_return_parts(kind, wire)
+		raw_adjustment = wire.get("receivableAdjustment")
+		if raw_adjustment is not None and kind not in ("void", "return"):
+			raise ValueError(
+				f"ReversalRef.receivableAdjustment is only allowed on a void or return, not {kind!r}"
+			)
 		business_date = _optional_date(wire, "businessDate")
 		if business_date is not None and recorded_at is None:
 			# Only BOTH-absent is the older-Backend-Core fallback: a lone day would be ignored by the
@@ -344,6 +378,9 @@ class ReversalRef:
 			business_date=business_date,
 			return_lines=return_lines,
 			refund_tenders=refund_tenders,
+			receivable_adjustment=(
+				None if raw_adjustment is None else ReceivableAdjustment.from_wire(raw_adjustment)
+			),
 		)
 
 

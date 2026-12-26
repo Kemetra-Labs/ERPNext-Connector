@@ -56,8 +56,15 @@ from collections.abc import Callable
 
 from .builder import build_sales_invoice
 from .contracts import PostingWorkItem
+from .credit_reversal import (
+	adjustment_amounts,
+	is_credit_reversal,
+	payer_of,
+	with_adjustment_remark,
+)
 from .idempotency import provenance_id
 from .posting_time import UTC_CLOCK, PostingStamp, apply_stamp, stamp_for
+from .tender import build_payments
 from .vat_policy import VatRow
 
 
@@ -130,7 +137,8 @@ def build_reversing_invoice(
 	# RT-78 / RT-10 D6: only a void mirrors the sale's tenders. Strip them for any other kind, so the
 	# forward builder never settles (or tender-validates) a refund against the whole sale's payments.
 	source = work_item
-	if reversal_kind != "void" and work_item.sale.tenders:
+	credit = is_credit_reversal(work_item)
+	if (reversal_kind != "void" or credit) and work_item.sale.tenders:
 		source = dataclasses.replace(work_item, sale=dataclasses.replace(work_item.sale, tenders=()))
 
 	# Compose on the forward builder: this validates money (FR-009) on the POSITIVE magnitudes and
@@ -140,11 +148,25 @@ def build_reversing_invoice(
 		source,
 		uom_for=uom_for,
 		warehouse_for=warehouse_for,
-		customer_for=customer_for,
+		# RTV-112: a credit sale's credit note goes to its payer, never the store's Customer.
+		customer_for=(lambda _store: payer_of(work_item)) if credit else customer_for,
 		mode_of_payment_for=_mode_from_original,
 		company=company,  # the glue replaces it with the original invoice's company (RT-378)
 		vat=vat,
 	)
+
+	if credit and reversal_kind == "void":
+		# The sale was only partly paid: the cash paid back plus the debt cancelled must cover the lines.
+		payments = build_payments(
+			work_item.sale.tenders,
+			line_amounts=[item["amount"] for item in doc["items"]],
+			mode_of_payment_for=_mode_from_original,
+			responsibility_amounts=adjustment_amounts(work_item),
+		)
+		if payments:
+			doc["is_pos"] = 1
+			doc["payments"] = payments
+		with_adjustment_remark(doc, work_item)
 
 	# A credit note IS a Sales Invoice with is_return=1.
 	doc["is_return"] = 1

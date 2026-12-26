@@ -10,6 +10,7 @@ does not cover the lines is ``validation`` and never falls back to the store's C
 ``responsibilities`` builds exactly as before.
 """
 
+import dataclasses
 from typing import ClassVar
 
 import pytest
@@ -25,6 +26,7 @@ from retail_tower_erpnext_connector.connector.posting.reversal_policy import (
 )
 
 _PAYER = "Acme Insurance"
+_ADJUSTMENT_REF = "1d112000-0000-4000-8000-000000000001"
 _MODES = t.TenderModeMap({"cash": "Cash", "card_external": "Card Clearing"}).resolve
 
 
@@ -391,11 +393,19 @@ def _void_of(*, with_responsibilities: bool):
 
 
 class TestReversalOfAPayerSale:
-	"""The contract leaves a reversal of a responsibility-bearing sale undefined: never post it."""
+	"""RTV-112: the void of a payer-bearing sale is posted; an adjustment without a payer is not."""
 
-	def test_a_void_of_a_payer_sale_is_unsupported(self):
+	def test_a_void_of_a_payer_sale_is_supported(self):
+		assert_reversal_supported(_void_of(with_responsibilities=True))  # raises nothing
+
+	def test_an_adjustment_without_a_payer_is_unsupported(self):
+		work_item = _void_of(with_responsibilities=False)
+		adjusted = dataclasses.replace(
+			work_item.reversal_of,
+			receivable_adjustment=c.ReceivableAdjustment(adjustment_ref=_ADJUSTMENT_REF, amount="10.00"),
+		)
 		with pytest.raises(UnsupportedReversal, match="responsib"):
-			assert_reversal_supported(_void_of(with_responsibilities=True))
+			assert_reversal_supported(dataclasses.replace(work_item, reversal_of=adjusted))
 
 	def test_a_void_of_an_ordinary_sale_stays_supported(self):
 		assert_reversal_supported(_void_of(with_responsibilities=False))  # raises nothing

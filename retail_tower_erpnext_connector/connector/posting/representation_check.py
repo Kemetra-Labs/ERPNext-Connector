@@ -217,6 +217,9 @@ def replay_exemptions(work_item: PostingWorkItem) -> frozenset[str]:
 	posted on the store's Customer, or another payer, is a mismatch) without reading any current map.
 	"""
 	if work_item.kind == "reversal":
+		# RTV-112: a credit sale's credit note stays held to its payer's Customer.
+		if work_item.sale.responsibilities:
+			return frozenset({"warehouse", "uom", "taxes"})
 		return frozenset({"warehouse", "uom", "customer", "taxes"})
 	if work_item.sale.responsibilities:
 		return frozenset({"warehouse", "uom", "company", "taxes"})

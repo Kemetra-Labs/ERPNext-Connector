@@ -76,9 +76,11 @@ from .contracts import (
 	SaleTender,
 	is_give_back_ref,
 )
+from .credit_reversal import adjustment_amounts, is_credit_reversal, payer_of, with_adjustment_remark
 from .idempotency import provenance_id
 from .posting_time import UTC_CLOCK, PostingStamp, apply_stamp, stamp_for
 from .reversal_builder import _negate, reversal_stamp_source
+from .tender import build_payments
 from .vat_policy import VatRow, informational_tax
 
 
@@ -160,22 +162,36 @@ def build_return_invoice(
 		work_item = informational_tax(work_item)
 	ref = _return_ref(work_item)
 	give_back = _give_back_item(ref, resolvers)
+	credit = is_credit_reversal(work_item)
 	returned_sale = dataclasses.replace(
 		work_item.sale,
 		lines=tuple(
 			piece for rl in ref.return_lines for piece in _credit_note_lines(work_item, rl, give_back)
 		),
-		tenders=tuple(SaleTender(method=t.method, amount=t.amount) for t in ref.refund_tenders),
+		tenders=() if credit else _refund_as_tenders(ref),
 	)
 	doc = build_sales_invoice(
 		dataclasses.replace(work_item, sale=returned_sale),
 		uom_for=resolvers.uom_for,
 		warehouse_for=resolvers.warehouse_for,
-		customer_for=resolvers.customer_for,
+		# RTV-112: a credit sale's credit note goes to its payer, never the store's Customer.
+		customer_for=(lambda _store: payer_of(work_item)) if credit else resolvers.customer_for,
 		mode_of_payment_for=resolvers.mode_of_payment_for,
 		company=company,  # the glue replaces it with the original invoice's company (RT-378)
 		vat=vat,
 	)
+	if credit:
+		# The cash paid out (possibly none) plus the debt cancelled must cover the returned lines.
+		payments = build_payments(
+			_refund_as_tenders(ref),
+			line_amounts=[item["amount"] for item in doc["items"]],
+			mode_of_payment_for=resolvers.mode_of_payment_for,
+			responsibility_amounts=adjustment_amounts(work_item),
+		)
+		if payments:
+			doc["is_pos"] = 1
+			doc["payments"] = payments
+		with_adjustment_remark(doc, work_item)
 
 	doc["is_return"] = 1
 	doc["update_stock"] = 1  # the glue mirrors the original invoice's update_stock
@@ -197,13 +213,19 @@ def build_return_invoice(
 
 
 def _return_ref(work_item: PostingWorkItem):
-	"""The work item's ``return`` reference; fail closed on another kind or no refund tenders."""
+	"""The work item's ``return`` reference; fail closed on another kind or an ordinary return with no refund tenders."""
 	ref = work_item.reversal_of
 	if ref is None or ref.reversal_kind != "return":
 		raise ValueError("build_return_invoice expects a reversal work-item of reversalKind 'return'")
-	if not ref.refund_tenders:
+	# RTV-112: a credit return may carry no refundTenders (the debt is lowered instead, or only free lines came
+	# back); the coverage check on its payments still refuses lines that neither covers.
+	if not ref.refund_tenders and not is_credit_reversal(work_item):
 		raise MissingRefundTenders()
 	return ref
+
+
+def _refund_as_tenders(ref) -> tuple[SaleTender, ...]:
+	return tuple(SaleTender(method=t.method, amount=t.amount) for t in ref.refund_tenders)
 
 
 def _negate_rows(doc: dict) -> None:
@@ -211,7 +233,7 @@ def _negate_rows(doc: dict) -> None:
 	for item in doc["items"]:
 		item["qty"] = _negate(item["qty"])
 		item["amount"] = _negate(item["amount"])
-	for payment in doc["payments"]:
+	for payment in doc.get("payments", []):
 		payment["amount"] = _negate(payment["amount"])
 
 
