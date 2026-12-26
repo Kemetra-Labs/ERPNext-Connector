@@ -58,6 +58,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
 		"connector.drawer_cash_map",
 		"connector.drawer_cash_settings",
 		"connector.drawer_cash_writer",
+		"connector.write_off_account",
+		"connector.write_off_settings",
 		"connector.feed_state",
 		"connector.http_transport",
 		"connector.job_time_limit",

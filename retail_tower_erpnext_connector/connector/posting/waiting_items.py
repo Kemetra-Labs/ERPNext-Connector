@@ -41,7 +41,7 @@ _NOT_POSTED = frozenset({"permanently_rejected", "failed_transient"})
 # The kinds that never bring stock in. Behind any other waiting kind, a "no" can be a mere lack of its stock. A transfer
 # dispatch is not one of them: Backend-Core offers the receipt at the other store only after the dispatch is posted.
 _BRINGS_NO_STOCK = frozenset(
-	{"sale_post", "purchase_return", "supplier_payment", "opening_ledger", "drawer_cash"}
+	{"sale_post", "purchase_return", "supplier_payment", "opening_ledger", "drawer_cash", "stock_write_off"}
 )
 
 
@@ -54,6 +54,8 @@ def item_codes(item: PostingWorkItem) -> frozenset[str]:
 	"""The ERPNext Items the work item moves or bills."""
 	if item.sale is not None:
 		return frozenset(line.erpnext_item_ref.name for line in item.sale.lines)
+	if item.kind == "stock_write_off":
+		return frozenset({item.stock_write_off.item_code})
 	bodies = (
 		item.count,
 		item.transfer,

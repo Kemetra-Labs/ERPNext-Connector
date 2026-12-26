@@ -709,10 +709,11 @@ def post_work_item(
 
 	# RT-1514: a `transfer_dispatch` or `transfer_receive` item posts a native Stock Entry through its own leg,
 	# which does its own Draft-aware provenance lookup (the Posting Log replay guard below is for sales).
-	if work_item.kind in ("transfer_dispatch", "transfer_receive"):
-		return _post_transfer(
-			work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id
-		)
+	# RTV-32: a `stock_write_off` item is the same kind of Stock Entry ("Material Issue"), through its own leg. The
+	# heartbeat holds that kind back, so Backend-Core does not emit it yet.
+	if work_item.kind in ("transfer_dispatch", "transfer_receive", "stock_write_off"):
+		leg = _post_write_off if work_item.kind == "stock_write_off" else _post_transfer
+		return leg(work_item, client=client, store=store, uom_map=uom_map, correlation_id=correlation_id)
 
 	# RT-1692: a purchase kind posts ERPNext's native buying document (Purchase Receipt, Purchase Invoice, Payment
 	# Entry, or the return pair) through its own leg, which does its own Draft-aware provenance lookup. The
@@ -848,6 +849,30 @@ def _post_transfer(
 		uom_map=uom_map,
 	)
 	_log_signal("posting.transfer", work_item, correlation_id, outcome=outcome)
+	return outcome
+
+
+def _post_write_off(
+	work_item: PostingWorkItem,
+	*,
+	client: PostingFeedClient,
+	store: IdempotencyStore,
+	uom_map: UomMap,
+	correlation_id: str,
+) -> str:
+	"""RTV-32 — post one hand write-off (the port reads and writes ERPNext)."""
+	from .frappe_write_off_port import FrappeWriteOffPort
+	from .write_off_flow import post_write_off_work_item
+
+	outcome = post_write_off_work_item(
+		work_item,
+		client=client,
+		store=store,
+		port=FrappeWriteOffPort(),
+		site_tz=frappe.utils.get_system_timezone(),
+		uom_map=uom_map,
+	)
+	_log_signal("posting.write_off", work_item, correlation_id, outcome=outcome)
 	return outcome
 
 

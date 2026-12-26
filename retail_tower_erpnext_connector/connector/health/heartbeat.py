@@ -35,8 +35,8 @@ from ..text import error_code
 from .back_dated_role import BackDatedRole
 
 # Kinds this build accepts but must not advertise on any site. RTV-111: `drawer_cash` posts, but connector-health does
-# not list it yet, and Backend-Core would refuse a heartbeat that names it.
-HELD_BACK_KINDS: frozenset[str] = frozenset({"drawer_cash"})
+# not list it yet, and Backend-Core would refuse a heartbeat that names it. RTV-32: `stock_write_off` the same.
+HELD_BACK_KINDS: frozenset[str] = frozenset({"drawer_cash", "stock_write_off"})
 
 # RT-1703: the opening kinds post as the opening write identity, so a site advertises them only once the provisioner
 # has created that identity there (connector-health 1.5.0-draft lists them). Backend-Core emits them only for a lab or

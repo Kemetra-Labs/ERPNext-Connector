@@ -32,6 +32,19 @@ class ConnectorSettings(Document):
 		for field in _PROFILE_STATUS_FIELDS + _FEED_STATE_FIELDS:
 			self.set(field, frappe.db.get_single_value("Connector Settings", field))
 		self._check_drawer_cash_accounts()
+		self._check_write_off_account()
+
+	def _check_write_off_account(self):
+		"""RTV-32: checked only when it changed, so an account that went bad since never stops an operator from saving
+		something else. Posting checks it again."""
+		account = self.get("write_off_account")
+		if not account or account == frappe.db.get_single_value("Connector Settings", "write_off_account"):
+			return
+		from ...write_off_settings import account_problem_of
+
+		problem = account_problem_of(account)
+		if problem:
+			frappe.throw(problem, title="Write-off Account")
 
 	def _check_drawer_cash_accounts(self):
 		"""RTV-111: checked only when a drawer cash row or the Mode of Payment for cash changed, so an account that went
