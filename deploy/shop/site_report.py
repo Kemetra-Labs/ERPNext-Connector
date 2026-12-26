@@ -2,9 +2,11 @@
 
   ... /home/frappe/frappe-bench/env/bin/python - <site> summary      < site_report.py    what a restored copy holds, as key=value lines
   ... /home/frappe/frappe-bench/env/bin/python - <site> posting-log  < site_report.py    every document the Connector made that still exists
+  ... /home/frappe/frappe-bench/env/bin/python - <site> items        < site_report.py    every Item code on the site
 
 `posting-log` is the input of Backend-Core's `erp-restore-reoffer --erp-log -`: source system, external id and document
-name, tab-separated, with a header. Neither mode prints a price, a customer or a secret.
+name, tab-separated, with a header. `items` is the input of `erp-restore-reoffer items --erp-items -`: the line
+`item_code`, then one code a line. No mode prints a price, a customer or a secret.
 """
 
 import sys
@@ -44,12 +46,18 @@ def posting_log() -> None:
 			print("\t".join(row))
 
 
+def items() -> None:
+	print("item_code")
+	for code in frappe.get_all("Item", pluck="name", order_by="name asc"):
+		print(code)
+
+
 if __name__ == "__main__":
 	site, mode = sys.argv[1], sys.argv[2]
 	frappe.init(site=site, sites_path=".")
 	frappe.connect()
 	try:
 		frappe.db.sql("SET SESSION TRANSACTION READ ONLY")
-		{"summary": summary, "posting-log": posting_log}[mode]()
+		{"summary": summary, "posting-log": posting_log, "items": items}[mode]()
 	finally:
 		frappe.destroy()

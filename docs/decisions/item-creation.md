@@ -50,10 +50,10 @@ Backend-Core asks for it through the feed.
   Then they remove its barcodes and change its item name, and an administrator clears its `rt_product_ref` (read-only on
   the form); otherwise the old Item is found again. Then the link is retired in Retail Tower and a new Item is asked for.
   Its code ends in `-2`.
-- **ERPNext restored from a backup:** Items created after the backup are missing, and their sales are refused until
-  they are back with the same code. Asking again for products that are already linked is **not built yet**; it must be
-  settled before creating is switched on for a tenant. Until then an administrator creates those Items by hand with the
-  same code, unit, tracking and `rt_product_ref`.
+- **ERPNext restored from a backup:** Items created after the backup are missing, and their sales are refused. Before
+  sales are offered again, the operator lists the missing Items and asks again for those Retail Tower made (RTV-149,
+  runbook "After an ERPNext restore"). The Item is made again with the same code, name, unit, tracking and barcodes,
+  only under the same approval. The link does not change. Any other missing Item is created by hand.
 - **The approval is withdrawn while a request is being worked on:** that request may still finish. No product is
   started after the 10 minutes it lives, and no new request is offered.
 - **Renaming or merging a created Item in ERPNext breaks its link.** People change the name, not the code.
