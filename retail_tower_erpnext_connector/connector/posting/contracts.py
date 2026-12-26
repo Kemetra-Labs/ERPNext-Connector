@@ -1099,6 +1099,7 @@ _PURCHASE_INVOICE_KEYS = (
 	"againstReceipts",
 	"warehouseRef",
 	"lines",
+	"supplierInvoiceDate",
 )
 _SUPPLIER_PAYMENT_KEYS = (
 	"paymentRef",
@@ -1304,6 +1305,8 @@ class PurchaseInvoicePosting:
 	against_receipts: tuple[str, ...]
 	warehouse: str | None
 	lines: tuple[PurchaseInvoiceLine, ...]
+	# RTV-127: set when the invoice bills a receipt from before the books start, which ERPNext never had.
+	supplier_invoice_date: str | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> PurchaseInvoicePosting:
@@ -1347,18 +1350,27 @@ class PurchaseInvoicePosting:
 			against_receipts=receipts,
 			warehouse=warehouse,
 			lines=lines,
+			supplier_invoice_date=(
+				None
+				if wire.get("supplierInvoiceDate") is None
+				else _calendar_date(wire["supplierInvoiceDate"], "PurchaseInvoicePosting.supplierInvoiceDate")
+			),
 		)
 		posting._check_basis()
 		return posting
 
 	def _check_basis(self) -> None:
 		if self.basis == "receipts":
-			if not self.against_receipts or self.warehouse is not None:
+			# RTV-127: a receipt from before the books start is not named, and neither are its lines.
+			older = self.supplier_invoice_date is not None
+			unnamed = any(line.receipt_line_ref is None for line in self.lines)
+			if (not self.against_receipts and not older) or self.warehouse is not None:
 				raise ValueError("a receipts-basis invoice names its receipts and carries no warehouseRef")
-			if any(line.receipt_line_ref is None for line in self.lines):
+			if unnamed and not older:
 				raise ValueError("every line of a receipts-basis invoice names its receiptLineRef")
 		elif (
-			self.against_receipts
+			self.supplier_invoice_date is not None
+			or self.against_receipts
 			or self.warehouse is None
 			or any(line.receipt_line_ref is not None for line in self.lines)
 		):
@@ -1562,6 +1574,7 @@ _OPENING_LEDGER_KEYS = (
 	"payables",
 	"journalLines",
 	"accountant",
+	"receivedNotBilled",
 )
 _OPENING_INVOICE_KEYS = (
 	"rowRef",
@@ -1571,6 +1584,7 @@ _OPENING_INVOICE_KEYS = (
 	"postingDate",
 	"dueDate",
 	"outstandingAmount",
+	"purchaseInvoiceRef",
 )
 _OPENING_JOURNAL_KEYS = ("lineRef", "accountRef", "debit", "credit")
 _OPENING_ACCOUNTANT_KEYS = ("name", "signedOn", "fileSha256")
@@ -1663,6 +1677,8 @@ class OpeningInvoiceRow:
 	posting_date: str
 	due_date: str
 	outstanding_amount: str
+	# RTV-127, payables only: the Retail Tower invoice this debt is what is left of.
+	purchase_invoice_ref: str | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> OpeningInvoiceRow:
@@ -1678,6 +1694,11 @@ class OpeningInvoiceRow:
 			posting_date=_calendar_date(wire["postingDate"], "OpeningInvoiceRow.postingDate"),
 			due_date=_calendar_date(wire["dueDate"], "OpeningInvoiceRow.dueDate"),
 			outstanding_amount=_positive_amount(wire, "outstandingAmount", "OpeningInvoiceRow"),
+			purchase_invoice_ref=(
+				None
+				if wire.get("purchaseInvoiceRef") is None
+				else _non_empty_str(wire["purchaseInvoiceRef"], "OpeningInvoiceRow.purchaseInvoiceRef")
+			),
 		)
 
 
@@ -1757,6 +1778,8 @@ class OpeningLedgerPosting:
 	journal_lines: tuple[OpeningJournalLine, ...]
 	accountant: OpeningAccountantSignOff
 	require_empty_books: bool = False
+	# RTV-127: the receipts from before the books start that are not billed yet.
+	received_not_billed: str | None = None
 
 	@classmethod
 	def from_wire(cls, wire: Mapping[str, object]) -> OpeningLedgerPosting:
@@ -1779,6 +1802,11 @@ class OpeningLedgerPosting:
 			),
 			accountant=OpeningAccountantSignOff.from_wire(wire["accountant"]),  # type: ignore[arg-type]
 			require_empty_books=_require_empty_books(wire, where),
+			received_not_billed=(
+				None
+				if wire.get("receivedNotBilled") is None
+				else _positive_amount(wire, "receivedNotBilled", where)
+			),
 		)
 
 

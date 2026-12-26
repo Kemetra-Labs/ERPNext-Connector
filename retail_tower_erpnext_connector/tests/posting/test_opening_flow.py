@@ -32,6 +32,7 @@ _ACCOUNTS = {
 	"Capital Stock - RT": of.AccountFacts(True, account_type="Equity"),
 	"Debtors - RT": of.AccountFacts(True, account_type="Receivable"),
 	_TO: of.AccountFacts(True, account_type="Temporary"),
+	"SRBNB - RT": of.AccountFacts(True, account_type="Stock Received But Not Billed"),
 	"Rent - RT": of.AccountFacts(True, profit_and_loss=True),
 	"Frozen - RT": of.AccountFacts(True, frozen=True),
 	"Group - RT": of.AccountFacts(True, is_group=True),
@@ -63,6 +64,8 @@ class _Port:
 		self.foreign: str | None = None
 		self.books_unreadable = False
 		self.books_checks = 0
+		self.unbilled_account: str | None = "SRBNB - RT"
+		self.invoice_key = True
 		self._n = 0
 
 	def indexes_ready(self):
@@ -101,6 +104,12 @@ class _Port:
 
 	def temporary_opening_account(self, company):
 		return self.to_account
+
+	def unbilled_receipts_account(self, company):
+		return self.unbilled_account
+
+	def invoice_key_ready(self):
+		return self.invoice_key
 
 	def cost_center(self, company):
 		return "Main - RT"
@@ -610,6 +619,48 @@ class TestOpeningLedger:
 # ---------------------------------------------------------------------------------------------
 # requireEmptyBooks (RTV-92)
 # ---------------------------------------------------------------------------------------------
+
+
+def _older_purchases(wire: dict) -> None:
+	"""RTV-127: the payable is what is left of a Retail Tower invoice, and 50 was received and not billed."""
+	body = wire["openingLedger"]
+	body["payables"][0]["purchaseInvoiceRef"] = "INV-7"
+	body["receivedNotBilled"] = "50.00"
+	body["journalLines"][1]["credit"] = "1550"
+
+
+class TestOlderPurchases:
+	def test_the_bill_carries_the_invoice_key_and_the_journal_the_unbilled_receipts(self) -> None:
+		port = _posted_stock()
+		outcome, _, _ = _run(port, _item(ledger_wire(), _older_purchases))
+		assert outcome == "posted"
+		_si, pi, je = port.submitted[1:]
+		assert pi["rt_invoice_external_id"] == "supplier_invoice:INV-7"
+		assert pi["rt_external_id"].endswith("#payable:P1")
+		unbilled = [r for r in je["accounts"] if r["account"] == "SRBNB - RT"]
+		assert [(r["debit_in_account_currency"], r["credit_in_account_currency"]) for r in unbilled] == [
+			("0", "50.00")
+		]
+
+	def test_a_second_run_finds_every_document(self) -> None:
+		port = _posted_stock()
+		_run(port, _item(ledger_wire(), _older_purchases))
+		written = len(port.submitted)
+		assert _run(port, _item(ledger_wire(), _older_purchases))[0] == "posted"
+		assert len(port.submitted) == written
+
+	def test_waits_while_the_site_has_no_field_for_the_key(self) -> None:
+		port = _posted_stock()
+		port.invoice_key = False
+		assert _run(port, _item(ledger_wire(), _older_purchases))[0] == "failed_transient"
+		assert len(port.submitted) == 1
+
+	def test_without_the_account_nothing_is_written(self) -> None:
+		port = _posted_stock()
+		port.unbilled_account = None
+		_, client, _ = _run(port, _item(ledger_wire(), _older_purchases))
+		assert _rejected_code(client) == "unmapped_account"
+		assert len(port.submitted) == 1
 
 
 def _dated(wire: dict) -> c.PostingWorkItem:

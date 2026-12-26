@@ -371,13 +371,24 @@ class FrappePurchasePort:
 
 	@_reads
 	def posted_invoices(self, source_system: str, external_id: str) -> list[PostedInvoice]:
+		"""By the document's own key, else by the Retail Tower invoice an opening bill carries (RTV-127). A replaced
+		opening leaves its cancelled bill behind: only the live one counts."""
+		fields = ["name", "docstatus", "supplier", "outstanding_amount"]
+		rows = frappe.get_all(
+			PURCHASE_INVOICE,
+			filters={"rt_source_system": source_system, "rt_external_id": external_id},
+			fields=fields,
+		)
+		if not rows and external_id.startswith("supplier_invoice:"):
+			rows = frappe.get_all(
+				PURCHASE_INVOICE,
+				filters={"rt_source_system": source_system, "rt_invoice_external_id": external_id},
+				fields=fields,
+			)
+			rows = [r for r in rows if int(r["docstatus"]) != 2] or rows
 		return [
 			PostedInvoice(r["name"], int(r["docstatus"]), r["supplier"], str(r["outstanding_amount"]))
-			for r in frappe.get_all(
-				PURCHASE_INVOICE,
-				filters={"rt_source_system": source_system, "rt_external_id": external_id},
-				fields=["name", "docstatus", "supplier", "outstanding_amount"],
-			)
+			for r in rows
 		]
 
 	@_reads

@@ -26,7 +26,12 @@ _FIXTURE = _ROOT / "fixtures" / "custom_field.json"
 _PATCHES_TXT = _ROOT / "patches.txt"
 _PATCH = "retail_tower_erpnext_connector.patches.opening_unique_provenance"
 _SCHEMA = "retail_tower_erpnext_connector.connector.schema"
-_NAMES = {"Journal Entry-rt_source_system", "Journal Entry-rt_external_id", "Customer-rt_customer_ref"}
+_NAMES = {
+	"Journal Entry-rt_source_system",
+	"Journal Entry-rt_external_id",
+	"Customer-rt_customer_ref",
+	"Purchase Invoice-rt_invoice_external_id",
+}
 
 
 def _fixture() -> dict[str, dict]:
@@ -38,7 +43,7 @@ def test_the_fields_ship_read_only_never_copied_and_exported() -> None:
 	for name in _NAMES:
 		field = fixture[name]
 		assert (field["fieldtype"], field["read_only"], field["no_copy"]) == ("Data", 1, 1), name
-		assert "RT-1703" in field["description"], name
+		assert "RT-1703" in field["description"] or "RTV-127" in field["description"], name
 	assert fixture["Customer-rt_customer_ref"]["unique"] == 1
 	(custom,) = [f for f in hooks.fixtures if f["dt"] == "Custom Field"]
 	(name_filter,) = [f for f in custom["filters"] if f[0] == "name"]

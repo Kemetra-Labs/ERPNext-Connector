@@ -195,6 +195,22 @@
  },
  {
   "doctype": "Custom Field",
+  "name": "Purchase Invoice-rt_invoice_external_id",
+  "dt": "Purchase Invoice",
+  "fieldname": "rt_invoice_external_id",
+  "label": "RT Invoice External Id",
+  "fieldtype": "Data",
+  "length": 200,
+  "insert_after": "rt_external_id",
+  "read_only": 1,
+  "no_copy": 1,
+  "print_hide": 1,
+  "search_index": 1,
+  "translatable": 0,
+  "description": "supplier_invoice:<invoiceRef> on an opening bill that is what is left of a Retail Tower invoice from before the books start (RTV-127); payments and supplier balance readings find the bill by it. Do not edit."
+ },
+ {
+  "doctype": "Custom Field",
   "name": "Payment Entry-rt_source_system",
   "dt": "Payment Entry",
   "fieldname": "rt_source_system",

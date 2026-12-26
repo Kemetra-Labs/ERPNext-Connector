@@ -94,6 +94,8 @@ OPENING_CUSTOM_FIELDS = (
 	"Journal Entry-rt_source_system",
 	"Journal Entry-rt_external_id",
 	"Customer-rt_customer_ref",
+	# RTV-127: the Retail Tower invoice an opening bill carries. Its absence stops only such a batch.
+	"Purchase Invoice-rt_invoice_external_id",
 )
 
 # ISO 4217 minor units for the currencies a Retail Tower tenant may post in. An unknown currency is

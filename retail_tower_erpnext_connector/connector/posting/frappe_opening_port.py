@@ -212,6 +212,14 @@ class FrappeOpeningPort:
 		return names[0] if names else None
 
 	@_reads
+	def unbilled_receipts_account(self, company: str) -> str | None:
+		return frappe.db.get_value("Company", company, "stock_received_but_not_billed") or None
+
+	@_reads
+	def invoice_key_ready(self) -> bool:
+		return bool(frappe.get_meta("Purchase Invoice").has_field("rt_invoice_external_id"))
+
+	@_reads
 	def cost_center(self, company: str) -> str | None:
 		return frappe.db.get_value("Company", company, "cost_center") or None
 

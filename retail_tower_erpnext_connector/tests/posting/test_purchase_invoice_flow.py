@@ -299,3 +299,32 @@ class TestShapeAndExactlyOnce:
 		port.submit_error = pf.PurchaseDuplicateProvenance("unique_rt_pi_provenance")
 		port.docs_after_duplicate = [_doc(_PI, 1)]
 		assert _run(port)[0] == "posted"
+
+
+def _older(body) -> None:
+	"""RTV-127: the only billed receipt is from before the books start, so ERPNext never had it."""
+	body["supplierInvoiceDate"] = "2026-10-20"
+	body["dueDate"] = "2026-11-20"
+	body.pop("againstReceipts", None)
+	for line in body["lines"]:
+		line["receiptLineRef"] = None
+
+
+class TestAnOlderReceipt:
+	def test_bills_no_receipt_and_keeps_the_suppliers_date(self):
+		port = _InvoicePort()
+		outcome, _, _ = _run(port, _item(mutate=_older))
+		assert outcome == "posted"
+		(doc,) = port.submitted
+		assert (doc["posting_date"], doc["bill_date"]) == ("2026-12-03", "2026-10-20")
+		# Already overdue on the day it posts, which ERPNext would refuse as a due date.
+		assert doc["due_date"] == "2026-12-03"
+		assert doc["update_stock"] == 0
+		assert "purchase_receipt" not in doc["items"][0] and "pr_detail" not in doc["items"][0]
+
+	def test_a_missing_receipt_line_is_still_refused_without_the_date(self):
+		def mutate(body):
+			body["lines"][0]["receiptLineRef"] = None
+
+		with pytest.raises(ValueError, match="receiptLineRef"):
+			_item(mutate=mutate)

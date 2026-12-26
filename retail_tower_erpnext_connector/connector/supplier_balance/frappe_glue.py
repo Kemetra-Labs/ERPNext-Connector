@@ -88,12 +88,15 @@ class FrappeBalanceSource:
 		return currency
 
 	def open_documents(self, limit: int) -> list[RawDocument]:
+		# RTV-127: an opening bill is reported under the Retail Tower invoice it is what is left of.
 		rows = frappe.db.sql(
 			"""
-			select rt_source_system, rt_external_id, name, cast(outstanding_amount as char), party_account_currency
+			select rt_source_system, coalesce(nullif(rt_invoice_external_id, ''), rt_external_id) as document_key,
+				name, cast(outstanding_amount as char), party_account_currency
 			from `tabPurchase Invoice`
 			where company = %(company)s and docstatus = 1 and outstanding_amount != 0
-				and rt_external_id regexp %(key)s and rt_source_system != ''
+				and (rt_external_id regexp %(key)s or rt_invoice_external_id regexp %(key)s)
+				and rt_source_system != ''
 			order by name limit %(limit)s
 			""",
 			{"company": self._company, "key": _KEY, "limit": limit},
@@ -101,13 +104,20 @@ class FrappeBalanceSource:
 		return [RawDocument(r[0], r[1], r[2], Decimal(r[3]), r[4]) for r in rows]
 
 	def cancelled_documents(self, limit: int) -> list[CancelledDocument]:
+		# A replaced opening leaves its cancelled bill behind: the invoice is cancelled only when no bill of it is live.
 		rows = frappe.db.sql(
 			"""
-			select rt_source_system, rt_external_id, name
-			from `tabPurchase Invoice`
-			where company = %(company)s and docstatus = 2
-				and rt_external_id regexp %(key)s and rt_source_system != ''
-			order by name limit %(limit)s
+			select c.rt_source_system, coalesce(nullif(c.rt_invoice_external_id, ''), c.rt_external_id), c.name
+			from `tabPurchase Invoice` c
+			where c.company = %(company)s and c.docstatus = 2
+				and (c.rt_external_id regexp %(key)s or c.rt_invoice_external_id regexp %(key)s)
+				and c.rt_source_system != ''
+				and not exists (
+					select 1 from `tabPurchase Invoice` l
+					where l.company = c.company and l.docstatus = 1
+						and nullif(c.rt_invoice_external_id, '') = l.rt_invoice_external_id
+				)
+			order by c.name limit %(limit)s
 			""",
 			{"company": self._company, "key": _KEY, "limit": limit},
 		)

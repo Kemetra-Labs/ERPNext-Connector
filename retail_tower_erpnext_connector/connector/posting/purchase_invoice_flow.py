@@ -163,7 +163,7 @@ def build_invoice(
 		}
 		if direct:
 			row["warehouse"] = body.warehouse
-		else:
+		elif line.line_ref in links:
 			link = links[line.line_ref]
 			row["purchase_receipt"] = link.receipt
 			row["pr_detail"] = link.row_name
@@ -178,8 +178,9 @@ def build_invoice(
 		"posting_date": stamp.posting_date,
 		"posting_time": stamp.posting_time,
 		"bill_no": body.supplier_invoice_number,
-		"bill_date": stamp.posting_date,
-		"due_date": body.due_date,
+		"bill_date": body.supplier_invoice_date or stamp.posting_date,
+		# RTV-127: an older invoice may already be overdue on the day it posts, which ERPNext refuses.
+		"due_date": max(body.due_date, stamp.posting_date) if body.supplier_invoice_date else body.due_date,
 		"update_stock": 1 if direct else 0,
 		"ignore_pricing_rule": 1,
 		"disable_rounded_total": 1,
@@ -313,6 +314,9 @@ def _receipt_links(
 	links: dict[str, _Link] = {}
 	for line in body.lines:
 		ref = line.receipt_line_ref or ""
+		if not ref and body.supplier_invoice_date is not None:
+			# A receipt from before the books start: the row bills no receipt and clears the opening figure.
+			continue
 		if ref not in by_line:
 			raise _refuse(
 				"receipt_not_billable", f"receipt line {ref} is not a line of the receipts the invoice names"

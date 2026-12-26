@@ -55,6 +55,8 @@ fixtures = [
 					"Purchase Receipt-rt_external_id",
 					"Purchase Invoice-rt_source_system",
 					"Purchase Invoice-rt_external_id",
+					# RTV-127: the Retail Tower invoice an opening bill is what is left of.
+					"Purchase Invoice-rt_invoice_external_id",
 					"Payment Entry-rt_source_system",
 					"Payment Entry-rt_external_id",
 					"Purchase Receipt Item-rt_line_ref",

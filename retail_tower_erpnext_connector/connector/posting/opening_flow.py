@@ -34,6 +34,10 @@ A part whose documents all exist is not checked, so a lost answer never blocks a
     Invoice Creation Tool builds them (``is_opening = Yes``, one row on the Temporary Opening account, the original
     invoice date and due date kept for ageing), then ONE Journal Entry (``Opening Entry``, ``is_opening = Yes``)
     for the residual balances, balanced by one Temporary Opening row;
+  - RTV-127: a payable that is what is left of a Retail Tower invoice also carries
+    ``rt_invoice_external_id = supplier_invoice:<ref>``, by which payments and balance readings find it; the value
+    received and not billed before the books start is one more Journal Entry row, a credit on the Company's "stock
+    received but not billed" account, which the later invoices clear;
   - a journal line on a receivable, payable or stock account, or on Temporary Opening itself, is refused
     (``control_account_in_journal``): only the invoices and the Stock Reconciliations post those;
   - ZERO CHECK, before anything new is submitted: the live Temporary Opening balance plus the effect of every
@@ -166,6 +170,14 @@ class OpeningErpPort(Protocol):
 	def stock_history(self, item_codes: list[str], warehouse: str) -> set[str]: ...
 
 	def temporary_opening_account(self, company: str) -> str | None: ...
+
+	def unbilled_receipts_account(self, company: str) -> str | None:
+		"""The Company's "stock received but not billed" account (RTV-127)."""
+		...
+
+	def invoice_key_ready(self) -> bool:
+		"""Whether the Purchase Invoice has ``rt_invoice_external_id``; without it ERPNext would drop the key."""
+		...
 
 	def cost_center(self, company: str) -> str | None: ...
 
@@ -377,9 +389,14 @@ class PlannedDocument:
 		return None if found is None else ErpnextDocumentRef(doctype=self.doctype, name=found.name)
 
 
-def journal_rows(body: OpeningLedgerPosting, temporary_opening: str) -> list[tuple[str, Decimal, Decimal]]:
-	"""The Journal Entry rows: every journal line, then ONE Temporary Opening row that balances them (or none)."""
+def journal_rows(
+	body: OpeningLedgerPosting, temporary_opening: str, unbilled_account: str = ""
+) -> list[tuple[str, Decimal, Decimal]]:
+	"""The Journal Entry rows: every journal line, the "received, not billed" credit when there is one, then ONE
+	Temporary Opening row that balances them (or none)."""
 	rows = [(j.account, Decimal(j.debit), Decimal(j.credit)) for j in body.journal_lines]
+	if body.received_not_billed is not None:
+		rows.append((unbilled_account, Decimal(0), Decimal(body.received_not_billed)))
 	net = sum((d - c for _, d, c in rows), Decimal(0))
 	if net > 0:
 		rows.append((temporary_opening, Decimal(0), net))
@@ -389,7 +406,10 @@ def journal_rows(body: OpeningLedgerPosting, temporary_opening: str) -> list[tup
 
 
 def plan_ledger(
-	work_item: PostingWorkItem, body: OpeningLedgerPosting, temporary_opening: str
+	work_item: PostingWorkItem,
+	body: OpeningLedgerPosting,
+	temporary_opening: str,
+	unbilled_account: str = "",
 ) -> list[PlannedDocument]:
 	"""Every document of the batch in posting order: receivables, payables, then the Journal Entry."""
 	base = work_item.external_id
@@ -418,7 +438,7 @@ def plan_ledger(
 				row,
 			)
 		)
-	rows = journal_rows(body, temporary_opening)
+	rows = journal_rows(body, temporary_opening, unbilled_account)
 	if rows:
 		effect = sum((d - c for account, d, c in rows if account == temporary_opening), Decimal(0))
 		planned.append(
@@ -514,6 +534,8 @@ def build_opening_invoice(
 		"rt_external_id": planned.external_id,
 		"items": [item],
 	}
+	if not sales and row.purchase_invoice_ref is not None:
+		payload["rt_invoice_external_id"] = f"supplier_invoice:{row.purchase_invoice_ref}"
 	if sales:
 		payload["customer"] = planned.party
 		payload["is_pos"] = 0
@@ -554,6 +576,7 @@ def build_opening_journal(
 def amounts_problem(body: OpeningLedgerPosting, precision: int) -> str | None:
 	values = [r.outstanding_amount for r in (*body.receivables, *body.payables)]
 	values += [v for j in body.journal_lines for v in (j.debit, j.credit)]
+	values += [] if body.received_not_billed is None else [body.received_not_billed]
 	for value in values:
 		if _decimals(value) > precision:
 			return f"amount {value} has more than the {precision} decimal places the Company currency keeps"
@@ -744,6 +767,7 @@ class _LedgerSite:
 	currency: str
 	temporary_opening: str
 	cost_center: str | None
+	unbilled_account: str
 
 
 def _check_ledger(body: OpeningLedgerPosting, port: OpeningErpPort) -> _LedgerSite:
@@ -762,7 +786,29 @@ def _check_ledger(body: OpeningLedgerPosting, port: OpeningErpPort) -> _LedgerSi
 	refusal = journal_account_problem(body, port.account_facts(accounts, company), temporary_opening)
 	if refusal:
 		raise refusal
-	return _LedgerSite(company, currency, temporary_opening, port.cost_center(company))
+	unbilled = _unbilled_account(body, port, company)
+	return _LedgerSite(company, currency, temporary_opening, port.cost_center(company), unbilled)
+
+
+def _unbilled_account(body: OpeningLedgerPosting, port: OpeningErpPort, company: str) -> str:
+	"""The account of the "received, not billed" row, or ``""`` when the batch has none (RTV-127)."""
+	if body.received_not_billed is None:
+		return ""
+	account = port.unbilled_receipts_account(company)
+	facts = port.account_facts([account], company).get(account) if account else None
+	if (
+		facts is None
+		or not facts.exists
+		or facts.is_group
+		or facts.disabled
+		or facts.frozen
+		or facts.profit_and_loss
+	):
+		raise _refuse(
+			"unmapped_account",
+			f"Company {company!r} has no usable 'stock received but not billed' account: {account!r}",
+		)
+	return account
 
 
 def _zero_check(port: OpeningErpPort, site: _LedgerSite, to_create: list[PlannedDocument]) -> None:
@@ -779,6 +825,11 @@ def _zero_check(port: OpeningErpPort, site: _LedgerSite, to_create: list[Planned
 		)
 
 
+def _invoice_key_ready(body: OpeningLedgerPosting, port: OpeningErpPort) -> bool:
+	"""False while a bill would be written without its Retail Tower invoice key: the site has not migrated (RTV-127)."""
+	return not any(r.purchase_invoice_ref for r in body.payables) or port.invoice_key_ready()
+
+
 def post_opening_ledger(
 	work_item: PostingWorkItem,
 	acker: _Acker,
@@ -792,14 +843,14 @@ def post_opening_ledger(
 	problem = ledger_shape_problem(work_item, body)
 	if problem:
 		raise _refuse("invalid_shape", problem)
-	if not port.indexes_ready() or not port.writer_ready():
+	if not port.indexes_ready() or not port.writer_ready() or not _invoice_key_ready(body, port):
 		return acker.transient()
 	first_part = _stock_parts_ready(work_item, body, port)
 	if first_part == _WAIT:
 		return acker.transient()  # a stock part is not posted yet: retried, never a guess
 	found = _documents_of_earlier_runs(work_item, body, port, acker)
 	site = _check_ledger(body, port)
-	planned = plan_ledger(work_item, body, site.temporary_opening)
+	planned = plan_ledger(work_item, body, site.temporary_opening, site.unbilled_account)
 	for doc in planned:
 		doc.decision = classify_existing(found.get(doc.external_id, []), doc.signature, doc.stamp)
 		if doc.decision.action in ("reconcile", "in_flight"):
