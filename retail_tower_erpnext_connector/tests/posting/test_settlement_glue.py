@@ -269,6 +269,31 @@ class TestSettlementInGlue:
 		assert client.acks[0]["reason"]["category"] == "validation"
 		assert fake.events == ["savepoint", "insert", "rollback"] and store.writes == []
 
+	@pytest.mark.parametrize(
+		("refusal", "category"),
+		[
+			("ClosedAccountingPeriod", "closed_period"),
+			("FiscalYearError", "closed_period"),
+			# A frozen Customer is not a closed period.
+			("PartyFrozen", "validation"),
+			("LinkValidationError", "validation"),
+		],
+	)
+	def test_a_submit_refused_by_a_closed_period_says_so(self, load_glue, monkeypatch, refusal, category):
+		# RTV-171: the sales leg reported every ERPNext refusal as `validation`.
+		fake = _Frappe()
+		fake._ = lambda text, *a, **k: text
+		error = type(refusal, (fake.ValidationError,), {})
+
+		def submit(_self):
+			raise error("refused")
+
+		monkeypatch.setattr(_Invoice, "submit", submit)
+		outcome, client, store = _post(load_glue(fake), _sale(_CASH), tender_map={"cash": "Cash"})
+		assert outcome == "permanently_rejected"
+		assert client.acks[0]["reason"]["category"] == category
+		assert store.writes == []
+
 	def test_same_method_split_tender_settles_with_two_rows_and_logs_its_refs(self, load_glue):
 		# RT-361 (G1): two cash tender lines post as two Cash rows (sequence order), the settlement
 		# check passes, and each row's tenderRef goes to the Connector's own log only (RT-264 D4).

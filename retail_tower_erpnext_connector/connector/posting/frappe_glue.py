@@ -57,6 +57,7 @@ from .credit_reversal import (
 from .errors import UnmappedPayer
 from .frappe_count_port import FrappeCountPort
 from .frappe_exceptions import _dup_provenance_exceptions, _transient_exceptions
+from .frappe_refusals import refusal_code
 from .give_back_item import GIVE_BACK_ITEM_CODE, GIVE_BACK_ITEM_FIELDS, resolve_give_back_item
 from .idempotency import IdempotencyConflict, IdempotencyStore, key_for, provenance_id
 from .payer import resolve_payer_customer
@@ -1194,12 +1195,21 @@ def _submit_or_reject(
 			work_item, key, exc, client=client, store=store, correlation_id=correlation_id
 		)
 	except frappe.ValidationError as exc:  # type: ignore[attr-defined]
-		# T051 — validation failure → permanently_rejected / validation.
-		return _reject(client, work_item, correlation_id, FailureKind.VALIDATION, _exception_message(exc))
+		# T051 — validation failure → permanently_rejected / validation, or closed_period (RTV-171).
+		return _reject(client, work_item, correlation_id, _submit_refusal_kind(exc), _exception_message(exc))
 	except Exception as exc:  # any OTHER error is non-retryable (F-005), not transient.
 		# Decision table row 9: an unclassified non-retryable error → permanently_rejected / other.
 		return _reject(client, work_item, correlation_id, FailureKind.OTHER, _exception_message(exc))
 	return _Submitted(sinv, document_ref, expected)
+
+
+def _submit_refusal_kind(exc: BaseException) -> FailureKind:
+	"""A closed period is named as such; a frozen Customer is not a period, so it stays ``validation``."""
+	try:
+		closed = type(exc).__name__ != "PartyFrozen" and refusal_code(exc) == "closed_period"
+	except Exception:  # naming the refusal must never cost the outcome its ack
+		closed = False
+	return FailureKind.CLOSED_PERIOD if closed else FailureKind.VALIDATION
 
 
 def _record_and_ack(
