@@ -426,6 +426,39 @@ class TestSettlement:
 				mode_of_payment_for=only_cash,
 			)
 
+	def test_wallet_and_instapay_settle_through_their_own_map_rows(self):
+		# RTV-170: a row per method; the reference is evidence and never reaches the document.
+		from retail_tower_erpnext_connector.connector.posting import tender as t
+
+		modes = {"cash": "Cash", "mobile_wallet": "Mobile Wallet", "instapay": "InstaPay"}
+		doc = _settle(
+			_tendered(
+				[
+					{"method": "cash", "amount": "50.00"},
+					{"method": "mobile_wallet", "amount": "60.00", "reference": "4821AB"},
+					{"method": "instapay", "amount": "90.00"},
+				]
+			),
+			mode_of_payment_for=t.TenderModeMap(modes).resolve,
+		)
+		assert doc["is_pos"] == 1
+		assert doc["payments"] == [
+			{"mode_of_payment": "Cash", "amount": "50.00"},
+			{"mode_of_payment": "Mobile Wallet", "amount": "60.00"},
+			{"mode_of_payment": "InstaPay", "amount": "90.00"},
+		]
+		assert "4821AB" not in str(doc)
+
+	@pytest.mark.parametrize("method", ["mobile_wallet", "instapay"])
+	def test_wallet_and_instapay_without_a_map_row_fail_closed(self, method):
+		from retail_tower_erpnext_connector.connector.posting import tender as t
+
+		with pytest.raises(t.UnmappedTender, match=method):
+			_settle(
+				_tendered([{"method": method, "amount": "200.00"}]),
+				mode_of_payment_for=t.TenderModeMap({"cash": "Cash", "card_external": "Card"}).resolve,
+			)
+
 	def test_voucher_tender_without_a_voucher_map_row_fails_closed(self):
 		# RT-1330: a `voucher` tender settles through its own map row; a site that has none (the
 		# Connector deployed, the Mode of Payment not yet mapped) never posts the sale unpaid: it

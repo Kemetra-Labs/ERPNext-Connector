@@ -254,6 +254,33 @@ class TestSaleTenders:
 		)
 		assert wi.sale.tenders[0].redemption_id is None
 
+	@pytest.mark.parametrize("method", ["mobile_wallet", "instapay"])
+	def test_wallet_and_instapay_parse_with_an_optional_reference(self, method):
+		# RTV-170 (posting-feed 1.30.0-draft): paid from the customer's phone, recorded by the cashier.
+		wi = c.PostingWorkItem.from_wire(
+			self._with_tenders(
+				[
+					{"method": "cash", "amount": "15.00"},
+					{"method": method, "amount": "5.00", "reference": "4821AB"},
+				]
+			)
+		)
+		assert wi.sale.tenders[1] == c.SaleTender(method=method, amount="5.00", reference="4821AB")
+		wi = c.PostingWorkItem.from_wire(self._with_tenders([{"method": method, "amount": "20.00"}]))
+		assert wi.sale.tenders == (c.SaleTender(method=method, amount="20.00"),)
+
+	@pytest.mark.parametrize("method", ["mobile_wallet", "instapay"])
+	def test_wallet_and_instapay_refuse_a_long_reference_and_a_redemption_id(self, method):
+		redemption = "0197d3a0-1111-7000-8000-00000000a001"
+		for extra, match in [
+			({"reference": "01001234567"}, "reference"),
+			({"redemptionId": redemption}, "redemption"),
+		]:
+			with pytest.raises(ValueError, match=match):
+				c.PostingWorkItem.from_wire(
+					self._with_tenders([{"method": method, "amount": "1.00", **extra}])
+				)
+
 	@pytest.mark.parametrize("amount", [1.5, "-1.00", "1.12345", "abc", "", None])
 	def test_amount_must_be_a_non_negative_exact_decimal_string(self, amount):
 		with pytest.raises(ValueError, match="amount"):

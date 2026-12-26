@@ -230,7 +230,8 @@ sets the site up **in ERPNext Desk**. Retail Tower does not load stock or change
    that carries tenders posts as one **Paid** Sales Invoice (`is_pos = 1`, one payment row per
    tender, no Payment Entry). RT-10 D3(b)/D5, amendment 011-DR-POSTING-A1.
    - In Connector Settings → *Tender → Mode of Payment Map*, add one row per method Backend-Core
-     sends: `cash`, `card_external` and, once vouchers are on (RT-1330), `voucher`. There is no
+     sends: `cash`, `card_external` and, once they are switched on, `voucher` (RT-1330), `mobile_wallet` and
+     `instapay` (RTV-170). There is no
      default. A sale whose method has no row is rejected as `validation`, and nothing posts.
    - Each mapped Mode of Payment needs a **default account for the company** (Mode of Payment →
      *Accounts*). The card clearing account is finance configuration. A missing account makes
@@ -253,6 +254,14 @@ sets the site up **in ERPNext Desk**. Retail Tower does not load stock or change
      **before** Backend-Core's `POS_SALE_VOUCHER_TENDER_ENABLED` is turned on. With the flag off,
      Backend-Core refuses voucher tenders, so nothing reaches ERPNext. A voucher sale offered to a
      Connector without the map row is rejected as `validation`, and that outcome is final.
+   - **Mobile wallet and InstaPay (RTV-170).** The customer pays from a phone and the cashier
+     records it; Retail Tower checks nothing with a provider. `mobile_wallet` and `instapay` are two
+     methods with a row each. In this order: create a Mode of Payment for each (Type *Bank*), add its
+     default account for the company (`<WALLET ACCOUNT>` and `<INSTAPAY ACCOUNT>` until the owner or
+     the accountant chooses), then add the two map rows. As with `voucher`, a row whose Mode of
+     Payment is missing, disabled or has no account **pauses all posting**. Finish this, with this
+     Connector version deployed, **before** Backend-Core's `POS_SALE_TRANSFER_TENDER_ENABLED` is
+     turned on: a sale refused for a missing row is rejected for good.
    - **Returns of voucher-tendered sales are refunded in cash** (prerequisite 9), never back to the
      voucher. A **void** is different: it mirrors the original invoice's own payment rows, so a
      voucher-tendered sale is voided through the same `Voucher` Mode of Payment.

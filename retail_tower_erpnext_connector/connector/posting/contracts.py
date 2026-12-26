@@ -3,7 +3,7 @@
 
 """Frozen read-models for the fixed 012 posting-feed contract (T010).
 
-These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.29.0-draft, including the RTV-32 write-off body, the RTV-111 drawer cash body, the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
+These mirror Data-Pulse-2's ``posting-feed.yaml`` 1:1 (1.30.0-draft, including the RTV-170 payment methods, the RTV-32 write-off body, the RTV-111 drawer cash body, the RT-1703 opening bodies, the RT-1692 purchase bodies, the RT-76 feed-1.2
 ``Sale.tenders`` settlement field, the RT-450 tracked-line fields and the RT-1114 ``voucher``
 tender method with its ``redemptionId``). The contract is
 DP2-owned and read-only (FR-015, Principle I) — these DTOs CITE it, never re-derive it.
@@ -65,8 +65,10 @@ REVERSAL_KINDS: frozenset[str] = frozenset({"void", "refund", "return"})
 # 012 SaleTender.method enum (RT-10 D2 pilot methods, plus RT-1114 `voucher` from posting-feed
 # 1.12.0-draft, RT-1098 decision 4A). A voucher tender settles through a `voucher` row of the tender
 # Mode of Payment map like any other method (RT-1330, R-4b), as a Paid SI `payments` row; without a
-# map row it fails closed (UnmappedTender → validation), never an unpaid SI.
-TENDER_METHODS: frozenset[str] = frozenset({"cash", "card_external", "voucher"})
+# map row it fails closed (UnmappedTender → validation), never an unpaid SI. RTV-170 (posting-feed
+# 1.30.0-draft): `mobile_wallet` and `instapay`, paid from the customer's phone and recorded by the
+# cashier, settle the same way, each through its own row.
+TENDER_METHODS: frozenset[str] = frozenset({"cash", "card_external", "voucher", "mobile_wallet", "instapay"})
 
 # 012 SaleLine.trackingMode enum (RT-450, 1.10.0-draft); null is "no profile determined".
 TRACKING_MODES: frozenset[str] = frozenset({"none", "batch", "serial"})
@@ -428,7 +430,7 @@ class SaleTender:
 		reference = wire.get("reference")
 		if reference is not None:
 			if method == "cash":
-				raise ValueError("SaleTender.reference is only allowed on card_external (012)")
+				raise ValueError("SaleTender.reference is not allowed on cash (012)")
 			if not isinstance(reference, str) or not _TENDER_REFERENCE_RE.fullmatch(reference):
 				raise ValueError(f"SaleTender.reference must match ^[A-Z0-9]{{1,6}}$, got {reference!r}")
 		return cls(
